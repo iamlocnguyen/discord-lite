@@ -62,7 +62,7 @@ if not "%EXIT_CODE%"=="0" (
 
 echo.
 echo Bạn có thể:
-echo   - Nhấp đúp "chay.bat"   để mở Discord Lite
+echo   - Nhấp đúp biểu tượng "Discord Lite" trên màn hình Desktop để mở ứng dụng
 echo   - Nhấp đúp "mo_env.bat" để mở cửa sổ lệnh có sẵn môi trường env\
 echo.
 if "%DO_PAUSE%"=="1" pause

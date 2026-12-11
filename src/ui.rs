@@ -5,7 +5,7 @@ use qrcode::{Color as QrColor, QrCode};
 
 use crate::models::{
     ChannelSummary, ChatMessage, GuildSummary, MAX_CACHED_MESSAGES, MAX_MESSAGE_LEN, NetCommand,
-    NetEvent,
+    NetEvent, ScreenShareQuality,
 };
 use crate::worker::WorkerHandle;
 
@@ -40,9 +40,9 @@ enum ActiveView {
     Guild(String),
 }
 
-/// Top-level `eframe::App` implementing the 2-column native Discord Login screen
+/// Top-level `eframe::App` implementing the 2-column Discord Lite Login screen
 /// (Email/Password + 2FA + QR Remote Auth v2) and the 3-column Chat workspace.
-pub struct DiscordNativeApp {
+pub struct DiscordLiteApp {
     worker: WorkerHandle,
     state: ConnectionState,
     email_input: String,
@@ -65,12 +65,13 @@ pub struct DiscordNativeApp {
     voice_muted: bool,
     voice_deafened: bool,
     screen_sharing: bool,
+    screen_share_quality: ScreenShareQuality,
     screen_share_status: String,
     last_error: Option<String>,
     scroll_to_bottom: bool,
 }
 
-impl DiscordNativeApp {
+impl DiscordLiteApp {
     /// Initializes the native app state, applies the Discord dark theme, and spawns
     /// the background `tokio` worker (which auto-restores DPAPI sessions or starts QR auth).
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -99,6 +100,7 @@ impl DiscordNativeApp {
             voice_muted: false,
             voice_deafened: false,
             screen_sharing: false,
+            screen_share_quality: ScreenShareQuality::FullHd1080p30,
             screen_share_status: String::new(),
             last_error: None,
             scroll_to_bottom: false,
@@ -397,21 +399,6 @@ impl DiscordNativeApp {
             }
 
             ui.add_space(10.0);
-            let popup_btn = egui::Button::new(
-                RichText::new("Mở cửa sổ đăng nhập có hCaptcha (1 lần)")
-                    .color(Color32::WHITE),
-            )
-            .fill(TEXT_SUCCESS)
-            .min_size(Vec2::new(310.0, 32.0));
-            if ui.add_enabled(!is_busy, popup_btn).clicked() && !is_busy {
-                self.last_error = None;
-                self.state = ConnectionState::Connecting(
-                    "Hãy đăng nhập trong cửa sổ vừa mở...".to_string(),
-                );
-                self.worker.send(NetCommand::OpenAuthPopup);
-            }
-
-            ui.add_space(10.0);
             if ui
                 .link(if self.show_token_fallback {
                     "Ẩn đăng nhập bằng Token"
@@ -699,9 +686,25 @@ impl DiscordNativeApp {
                                 if self.screen_sharing {
                                     self.worker.send(NetCommand::StopScreenShare);
                                 } else {
-                                    self.worker.send(NetCommand::StartScreenShare);
+                                    self.worker.send(NetCommand::StartScreenShare {
+                                        quality: self.screen_share_quality,
+                                    });
                                 }
                             }
+                            ui.add_enabled_ui(!self.screen_sharing, |ui| {
+                                egui::ComboBox::from_id_salt("screen_share_quality")
+                                    .width(88.0)
+                                    .selected_text(self.screen_share_quality.label())
+                                    .show_ui(ui, |ui| {
+                                        for q in ScreenShareQuality::ALL {
+                                            ui.selectable_value(
+                                                &mut self.screen_share_quality,
+                                                q,
+                                                q.label(),
+                                            );
+                                        }
+                                    });
+                            });
                         });
                         if !self.screen_share_status.is_empty() {
                             ui.label(
@@ -896,7 +899,7 @@ impl DiscordNativeApp {
     }
 }
 
-impl eframe::App for DiscordNativeApp {
+impl eframe::App for DiscordLiteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.process_events();
 

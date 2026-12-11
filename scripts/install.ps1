@@ -286,9 +286,12 @@ function Set-IsolatedEnvironment {
     $gccPath = Join-Path $mingwHome "bin\gcc.exe"
     $gxxPath = Join-Path $mingwHome "bin\g++.exe"
     $arPath  = Join-Path $mingwHome "bin\ar.exe"
-    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = $gccPath
-    $env:CC_x86_64_pc_windows_gnu                  = $gccPath
-    $env:CXX_x86_64_pc_windows_gnu                 = $gxxPath
+    # w64devkit bien dich GCC tinh khong co libgcc_eh.a; bat link-self-contained=yes de rustc
+    # dung linker & libgcc_eh.a tich hop san trong toolchain, con CC/CXX/AR van dung w64devkit.
+    Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER -ErrorAction SilentlyContinue
+    $env:RUSTFLAGS                 = "-C link-self-contained=yes"
+    $env:CC_x86_64_pc_windows_gnu  = $gccPath
+    $env:CXX_x86_64_pc_windows_gnu = $gxxPath
     $env:AR_x86_64_pc_windows_gnu                  = $arPath
 
     $sysRoot = $env:SystemRoot
@@ -388,6 +391,37 @@ function Install-MinGW {
 
 <#
 .SYNOPSIS
+    Chay lenh native va thu stdout/stderr an toan tren PowerShell 5.1.
+.DESCRIPTION
+    Tren PowerShell 5.1, khi $ErrorActionPreference = "Stop", chuyen huong 2>&1 se
+    bien moi dong ghi ra stderr (vd: "warn: no toolchain installed" cua rustup) thanh
+    loi terminating. Ham nay tam ha ErrorActionPreference ve Continue de thu output
+    va giu nguyen $LASTEXITCODE.
+.PARAMETER FilePath
+    Duong dan hoac ten lenh thuc thi.
+.PARAMETER Arguments
+    Danh sach tham so truyen vao lenh.
+#>
+function Invoke-NativeCapture {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$Arguments = @()
+    )
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        return @(& $FilePath @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+<#
+.SYNOPSIS
     Cai dat rustup va Rust toolchain (x86_64-pc-windows-gnu) vao env\rustup & env\cargo.
 .PARAMETER EnvRoot
     Duong dan thu muc env\.
@@ -435,7 +469,7 @@ function Install-RustToolchain {
     }
 
     $toolchainName = "$($Lock.rust.version)-$($Lock.rust.host)"
-    $installedList = (& $rustupExe toolchain list 2>&1) -join "`n"
+    $installedList = (Invoke-NativeCapture -FilePath $rustupExe -Arguments @("toolchain", "list")) -join "`n"
 
     if ($installedList -notmatch [regex]::Escape($toolchainName)) {
         Write-Log "[3/4] Đang cài đặt Rust toolchain $toolchainName (profile: $($Lock.rust.profile))..." "INFO"
@@ -490,9 +524,9 @@ function Invoke-VerifyAndBuild {
 
     Write-Log "[4/4] Đang kiểm tra môi trường trong env\..." "INFO"
 
-    $gccVer   = (& gcc --version 2>&1 | Select-Object -First 1)
-    $rustcVer = (& rustc --version 2>&1 | Select-Object -First 1)
-    $cargoVer = (& cargo --version 2>&1 | Select-Object -First 1)
+    $gccVer   = (Invoke-NativeCapture -FilePath "gcc"   -Arguments @("--version") | Select-Object -First 1)
+    $rustcVer = (Invoke-NativeCapture -FilePath "rustc" -Arguments @("--version") | Select-Object -First 1)
+    $cargoVer = (Invoke-NativeCapture -FilePath "cargo" -Arguments @("--version") | Select-Object -First 1)
 
     if ($LASTEXITCODE -ne 0) {
         throw "Kiểm tra công cụ thất bại sau khi cài đặt."
@@ -522,6 +556,55 @@ function Invoke-VerifyAndBuild {
         }
     } finally {
         Pop-Location
+    }
+}
+
+<#
+.SYNOPSIS
+    Tao bieu tuong (shortcut) "Discord Lite.lnk" truc tiep tren man hinh Desktop.
+.DESCRIPTION
+    Dung [Environment]::GetFolderPath('Desktop') de ho tro ca Desktop mac dinh lan
+    Desktop chuyen huong OneDrive, tro thang toi target\release\discord-lite.exe
+    kem icon assets\discord.ico.
+.PARAMETER ProjectRoot
+    Duong dan goc du an.
+#>
+function New-DesktopShortcut {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectRoot
+    )
+
+    $exePath = Join-Path $ProjectRoot "target\release\discord-lite.exe"
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        Write-Log "  [CẢNH BÁO] Chưa có $exePath — bỏ qua tạo biểu tượng Desktop." "WARN"
+        return
+    }
+
+    $desktopDir = [Environment]::GetFolderPath("Desktop")
+    if ([string]::IsNullOrWhiteSpace($desktopDir) -or -not (Test-Path -LiteralPath $desktopDir -PathType Container)) {
+        Write-Log "  [CẢNH BÁO] Không xác định được thư mục Desktop — bỏ qua tạo biểu tượng." "WARN"
+        return
+    }
+
+    $lnkPath  = Join-Path $desktopDir "Discord Lite.lnk"
+    $iconPath = Join-Path $ProjectRoot "assets\discord.ico"
+    $wsh      = $null
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc  = $wsh.CreateShortcut($lnkPath)
+        $sc.TargetPath       = $exePath
+        $sc.WorkingDirectory = $ProjectRoot
+        $sc.Description      = "Discord Lite"
+        if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
+            $sc.IconLocation = "$iconPath,0"
+        }
+        $sc.Save()
+        Write-Log "  [OK] Đã tạo biểu tượng trên Desktop: $lnkPath" "OK"
+    } finally {
+        if ($null -ne $wsh) {
+            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wsh)
+        }
     }
 }
 
@@ -558,6 +641,7 @@ try {
     Install-MinGW -EnvRoot $envRoot -MingwLock $lock.mingw
     Install-RustToolchain -EnvRoot $envRoot -Lock $lock
     Invoke-VerifyAndBuild -ProjectRoot $resolvedRoot -EnvRoot $envRoot -SkipBuild $SkipBuild.IsPresent
+    New-DesktopShortcut -ProjectRoot $resolvedRoot
 
     # Ghi manifest nho de nguoi dung biet moi truong da cai phien ban gi
     $manifest = [ordered]@{

@@ -8,7 +8,9 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use davey::{Codec, DaveSession, MediaType, ProposalsOperationType};
 use futures_util::{SinkExt, StreamExt};
 use openh264::OpenH264API;
-use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate};
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, QpRange, RateControlMode, UsageType,
+};
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use serde_json::Value;
 use tokio::net::UdpSocket;
@@ -17,14 +19,15 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use xcap::Monitor;
 
-use crate::models::NetEvent;
+use crate::models::{NetEvent, ScreenShareQuality};
 
 const TRANSPORT_MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 const VIDEO_PAYLOAD_TYPE: u8 = 101;
-const TARGET_FPS: u32 = 15;
-const MAX_WIDTH: usize = 1280;
-const MAX_HEIGHT: usize = 720;
 const MAX_RTP_PAYLOAD: usize = 1150;
+/// Quantization bounds (0=lossless, 51=max compression); capping max QP at 34
+/// prevents OpenH264 from crushing desktop text into blurry macroblocks.
+const SCREEN_QP_MIN: u8 = 12;
+const SCREEN_QP_MAX: u8 = 34;
 
 /// Parameters required to connect a Discord Go Live Stream Voice Gateway v8 session.
 #[derive(Debug, Clone)]
@@ -35,6 +38,7 @@ pub struct ScreenShareParams {
     pub session_id: String,
     pub token: String,
     pub endpoint: String,
+    pub quality: ScreenShareQuality,
 }
 
 /// Runs a pure-Rust Discord Go Live screen-sharing session (Voice Gateway v8 + DAVE E2EE
@@ -260,7 +264,21 @@ pub async fn run_screen_share<F>(
                                     *guard = Some(sess);
                                 }
 
-                                // Announce active H.264 720p screen stream via Op 12 Video.
+                                // Announce active H.264 screen stream via Op 12 Video matching selected preset.
+                                let (max_dims, fps, _target_bps, op12_max_bps) =
+                                    params.quality.profile();
+                                let max_resolution = match max_dims {
+                                    Some((w, h)) => serde_json::json!({
+                                        "type": "fixed",
+                                        "width": w,
+                                        "height": h
+                                    }),
+                                    None => serde_json::json!({
+                                        "type": "source",
+                                        "width": 0,
+                                        "height": 0
+                                    }),
+                                };
                                 let op12 = serde_json::json!({
                                     "op": 12,
                                     "d": {
@@ -269,13 +287,9 @@ pub async fn run_screen_share<F>(
                                         "rtx_ssrc": rtx_ssrc,
                                         "streams": [{
                                             "active": true,
-                                            "max_bitrate": 2_500_000,
-                                            "max_framerate": TARGET_FPS,
-                                            "max_resolution": {
-                                                "type": "fixed",
-                                                "width": MAX_WIDTH,
-                                                "height": MAX_HEIGHT
-                                            },
+                                            "max_bitrate": op12_max_bps,
+                                            "max_framerate": fps,
+                                            "max_resolution": max_resolution,
                                             "quality": 100,
                                             "rid": "100",
                                             "ssrc": video_ssrc,
@@ -297,12 +311,16 @@ pub async fn run_screen_share<F>(
                                         remote,
                                         video_ssrc,
                                         secret_key,
+                                        params.quality,
                                         Arc::clone(&dave),
                                         v_rx,
                                     );
                                     emit(NetEvent::ScreenShareStatus {
                                         active: true,
-                                        status: "Đang chia sẻ màn hình (720p H.264)".to_string(),
+                                        status: format!(
+                                            "Đang chia sẻ màn hình ({} H.264)",
+                                            params.quality.label()
+                                        ),
                                     });
                                 }
                             }
@@ -478,21 +496,25 @@ pub async fn run_screen_share<F>(
     }
 }
 
-/// Captures the primary monitor at 15 FPS (downscaled to <= 1280x720 even dims),
-/// encodes H.264 via OpenH264, applies DAVE E2EE video encryption when active,
-/// and transmits RFC 6184 FU-A RTP packets encrypted with XChaCha20Poly1305.
+/// Captures the primary monitor at the selected [`ScreenShareQuality`] preset,
+/// encodes H.264 via OpenH264 (`ScreenContentRealTime` + bounded QP for sharp text),
+/// applies DAVE E2EE video encryption when active, and transmits RFC 6184 FU-A RTP
+/// packets encrypted with XChaCha20Poly1305.
+#[allow(clippy::too_many_arguments)]
 fn spawn_screen_capture_sender(
     sock: Arc<UdpSocket>,
     remote: SocketAddr,
     video_ssrc: u32,
     secret_key: [u8; 32],
+    quality: ScreenShareQuality,
     dave: Arc<Mutex<Option<DaveSession>>>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
+    let (max_dims, target_fps, target_bps, _op12_max_bps) = quality.profile();
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
     let cap_stop = shutdown_rx.clone();
 
-    // Blocking thread: capture monitor + downscale + H.264 encode (keeps async runtime free).
+    // Blocking thread: capture monitor + optional bilinear downscale + H.264 encode (keeps async runtime free).
     std::thread::Builder::new()
         .name("discord-screen-capture".to_string())
         .spawn(move || {
@@ -507,14 +529,21 @@ fn spawn_screen_capture_sender(
                 return;
             };
 
+            // ScreenContentRealTime + Quality RC + bounded QP keeps small UI text crisp;
+            // Low complexity ensures 1080p@30fps stays real-time on CPU without frame stalls.
             let cfg = EncoderConfig::new()
-                .bitrate(BitRate::from_bps(1_500_000))
-                .max_frame_rate(FrameRate::from_hz(TARGET_FPS as f32));
+                .usage_type(UsageType::ScreenContentRealTime)
+                .rate_control_mode(RateControlMode::Quality)
+                .bitrate(BitRate::from_bps(target_bps))
+                .max_frame_rate(FrameRate::from_hz(target_fps as f32))
+                .qp(QpRange::new(SCREEN_QP_MIN, SCREEN_QP_MAX))
+                .complexity(Complexity::Low)
+                .skip_frames(false);
             let Ok(mut encoder) = Encoder::with_api_config(OpenH264API::from_source(), cfg) else {
                 return;
             };
 
-            let frame_interval = Duration::from_millis(1000 / u64::from(TARGET_FPS));
+            let frame_interval = Duration::from_millis(1000 / u64::from(target_fps.max(1)));
             let mut frame_count: u64 = 0;
 
             while !*cap_stop.borrow() {
@@ -522,22 +551,23 @@ fn spawn_screen_capture_sender(
                 if let Ok(img) = monitor.capture_image() {
                     let src_w = img.width() as usize;
                     let src_h = img.height() as usize;
-                    let (dst_w, dst_h, rgba) =
-                        downscale_rgba_even(img.as_raw(), src_w, src_h, MAX_WIDTH, MAX_HEIGHT);
-
-                    // Force periodic keyframe every 2 seconds so new viewers decode quickly.
-                    if frame_count.is_multiple_of((TARGET_FPS * 2) as u64) {
-                        encoder.force_intra_frame();
-                    }
-
-                    let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (dst_w, dst_h)));
-                    if let Ok(bitstream) = encoder.encode(&yuv) {
-                        let bytes = bitstream.to_vec();
-                        if !bytes.is_empty() {
-                            let _ = frame_tx.try_send(bytes);
+                    if let Some((dst_w, dst_h, rgba)) =
+                        scale_rgba_even_bilinear(img.as_raw(), src_w, src_h, max_dims)
+                    {
+                        // Force periodic keyframe every 2 seconds so new viewers decode quickly.
+                        if frame_count.is_multiple_of((target_fps * 2) as u64) {
+                            encoder.force_intra_frame();
                         }
+
+                        let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(&rgba, (dst_w, dst_h)));
+                        if let Ok(bitstream) = encoder.encode(&yuv) {
+                            let bytes = bitstream.to_vec();
+                            if !bytes.is_empty() {
+                                let _ = frame_tx.try_send(bytes);
+                            }
+                        }
+                        frame_count = frame_count.wrapping_add(1);
                     }
-                    frame_count = frame_count.wrapping_add(1);
                 }
 
                 let elapsed = tick_start.elapsed();
@@ -646,8 +676,8 @@ fn spawn_screen_capture_sender(
                         }
                     }
 
-                    // 90 kHz RTP clock increment per frame at TARGET_FPS.
-                    timestamp = timestamp.wrapping_add(90_000 / TARGET_FPS);
+                    // 90 kHz RTP clock increment per frame at target_fps.
+                    timestamp = timestamp.wrapping_add(90_000 / target_fps.max(1));
                 }
             }
         }
@@ -698,37 +728,95 @@ async fn send_video_rtp(
     }
 }
 
-/// Fast nearest-neighbor RGBA downscaler ensuring even dimensions required by YUV420/OpenH264.
-fn downscale_rgba_even(
+/// Prepares an RGBA frame with even dimensions required by YUV420/OpenH264.
+///
+/// - When `max_dims` is `None` (Source preset) or the capture already fits within
+///   `(max_w, max_h)`, pixels are preserved 1:1 with zero resampling blur (cropping
+///   at most 1px on odd edges to stay even).
+/// - When downscaling is required, uses 16.16 fixed-point bilinear interpolation
+///   for clean, legible desktop text instead of aliased nearest-neighbor sampling.
+/// - Returns `None` if dimensions are `< 2` or the input slice is truncated (S1/S2).
+fn scale_rgba_even_bilinear(
     src: &[u8],
     src_w: usize,
     src_h: usize,
-    max_w: usize,
-    max_h: usize,
-) -> (usize, usize, Vec<u8>) {
-    let scale = (max_w as f64 / src_w.max(1) as f64)
-        .min(max_h as f64 / src_h.max(1) as f64)
+    max_dims: Option<(usize, usize)>,
+) -> Option<(usize, usize, Vec<u8>)> {
+    let required_bytes = src_w.checked_mul(src_h)?.checked_mul(4)?;
+    if src_w < 2 || src_h < 2 || src.len() < required_bytes {
+        return None;
+    }
+
+    let needs_downscale = match max_dims {
+        Some((max_w, max_h)) if max_w >= 2 && max_h >= 2 => src_w > max_w || src_h > max_h,
+        _ => false,
+    };
+
+    if !needs_downscale {
+        let dst_w = src_w & !1;
+        let dst_h = src_h & !1;
+        if dst_w == src_w && dst_h == src_h {
+            return Some((dst_w, dst_h, src[..required_bytes].to_vec()));
+        }
+        // Crop 1px off odd edges without resampling so text remains pixel-sharp.
+        let mut out = Vec::with_capacity(dst_w * dst_h * 4);
+        for y in 0..dst_h {
+            let row_start = y * src_w * 4;
+            out.extend_from_slice(&src[row_start..row_start + dst_w * 4]);
+        }
+        return Some((dst_w, dst_h, out));
+    }
+
+    let (max_w, max_h) = max_dims?;
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
         .min(1.0);
     let dst_w = (((src_w as f64 * scale) as usize) & !1).max(2);
     let dst_h = (((src_h as f64 * scale) as usize) & !1).max(2);
 
-    if dst_w == src_w && dst_h == src_h {
-        return (dst_w, dst_h, src.to_vec());
-    }
-
     let mut out = vec![0u8; dst_w * dst_h * 4];
+    let x_ratio = (((src_w - 1) as u64) << 16) / (dst_w - 1) as u64;
+    let y_ratio = (((src_h - 1) as u64) << 16) / (dst_h - 1) as u64;
+
     for y in 0..dst_h {
-        let sy = (y * src_h / dst_h).min(src_h - 1);
+        let gy = y as u64 * y_ratio;
+        let sy0 = (gy >> 16) as usize;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let wy = ((gy & 0xFFFF) >> 8) as u32;
+        let inv_wy = 256 - wy;
+        let row0 = sy0 * src_w * 4;
+        let row1 = sy1 * src_w * 4;
+
         for x in 0..dst_w {
-            let sx = (x * src_w / dst_w).min(src_w - 1);
-            let s_idx = (sy * src_w + sx) * 4;
+            let gx = x as u64 * x_ratio;
+            let sx0 = (gx >> 16) as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let wx = ((gx & 0xFFFF) >> 8) as u32;
+            let inv_wx = 256 - wx;
+
+            let i00 = row0 + sx0 * 4;
+            let i10 = row0 + sx1 * 4;
+            let i01 = row1 + sx0 * 4;
+            let i11 = row1 + sx1 * 4;
             let d_idx = (y * dst_w + x) * 4;
-            if s_idx + 4 <= src.len() {
-                out[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
+
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+
+            for c in 0..3 {
+                let v = u32::from(src[i00 + c]) * w00
+                    + u32::from(src[i10 + c]) * w10
+                    + u32::from(src[i01 + c]) * w01
+                    + u32::from(src[i11 + c]) * w11;
+                out[d_idx + c] = ((v + 32_768) >> 16) as u8;
             }
+            out[d_idx + 3] = 255;
         }
     }
-    (dst_w, dst_h, out)
+
+    Some((dst_w, dst_h, out))
 }
 
 /// Splits an Annex-B H.264 bitstream (`00 00 01` or `00 00 00 01`) into raw NAL unit slices.

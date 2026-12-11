@@ -21,7 +21,9 @@ if not exist "%ENV_DIR%\cargo\bin\cargo.exe" (
 
 set "RUSTUP_HOME=%ENV_DIR%\rustup"
 set "CARGO_HOME=%ENV_DIR%\cargo"
-set "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=%ENV_DIR%\mingw64\bin\gcc.exe"
+REM w64devkit khong co libgcc_eh.a: bat link-self-contained=yes de rustc dung linker & libgcc_eh.a tich hop
+set "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="
+set "RUSTFLAGS=-C link-self-contained=yes"
 set "CC_x86_64_pc_windows_gnu=%ENV_DIR%\mingw64\bin\gcc.exe"
 set "CXX_x86_64_pc_windows_gnu=%ENV_DIR%\mingw64\bin\g++.exe"
 set "AR_x86_64_pc_windows_gnu=%ENV_DIR%\mingw64\bin\ar.exe"

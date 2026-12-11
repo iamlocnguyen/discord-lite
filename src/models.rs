@@ -32,6 +32,45 @@ pub struct ChatMessage {
     pub attachments: Vec<String>,
 }
 
+/// Quality presets for native Go Live H.264 screen sharing.
+///
+/// Defaults to [`Self::FullHd1080p30`] for crisp desktop text at reasonable CPU usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenShareQuality {
+    /// Downscaled up to 1280x720 at 30 FPS (3.0 Mbps) for low CPU / limited bandwidth.
+    Hd720p30,
+    /// Up to 1920x1080 at 30 FPS (6.0 Mbps) — default sharp desktop preset.
+    #[default]
+    FullHd1080p30,
+    /// Native monitor resolution (even-aligned, no downscale) at 30 FPS (8.0 Mbps).
+    Source30,
+}
+
+impl ScreenShareQuality {
+    /// Ordered list of presets displayed in the UI selector.
+    pub const ALL: [Self; 3] = [Self::Hd720p30, Self::FullHd1080p30, Self::Source30];
+
+    /// Short human-readable label for the UI dropdown and status bar.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hd720p30 => "720p 30fps",
+            Self::FullHd1080p30 => "1080p 30fps",
+            Self::Source30 => "Gốc 30fps",
+        }
+    }
+
+    /// Returns `(max_dims, fps, target_bitrate_bps, op12_max_bitrate_bps)` for this preset.
+    ///
+    /// `max_dims == None` means preserve the monitor's native resolution without downscaling.
+    pub const fn profile(self) -> (Option<(usize, usize)>, u32, u32, u32) {
+        match self {
+            Self::Hd720p30 => (Some((1280, 720)), 30, 3_000_000, 3_500_000),
+            Self::FullHd1080p30 => (Some((1920, 1080)), 30, 6_000_000, 6_500_000),
+            Self::Source30 => (None, 30, 8_000_000, 9_000_000),
+        }
+    }
+}
+
 /// Commands sent from the synchronous `egui` UI thread to the `tokio` worker thread.
 #[derive(Debug)]
 pub enum NetCommand {
@@ -39,7 +78,6 @@ pub enum NetCommand {
     LoginPassword { email: String, password: String },
     SubmitMfa { ticket: String, code: String },
     StartQrLogin,
-    OpenAuthPopup,
     Logout,
     LoadChannels { guild_id: String },
     LoadMessages { channel_id: String },
@@ -52,7 +90,9 @@ pub enum NetCommand {
     LeaveVoice,
     SetMute(bool),
     SetDeafen(bool),
-    StartScreenShare,
+    StartScreenShare {
+        quality: ScreenShareQuality,
+    },
     StopScreenShare,
 }
 

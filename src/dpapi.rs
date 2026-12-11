@@ -2,22 +2,29 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// 4-byte magic prefix identifying a DPAPI-protected Discord Native session file.
+/// 4-byte magic prefix identifying a DPAPI-protected Discord Lite session file.
 const SESSION_MAGIC: &[u8; 4] = b"DLTS";
 
 /// Upper bound on `session.bin` size (16 KB) to guard against malformed/corrupt files.
 const MAX_SESSION_FILE_BYTES: usize = 16 * 1024;
 
-/// Resolves `%LOCALAPPDATA%\DiscordNative\session.bin`.
+/// Resolves `%LOCALAPPDATA%\DiscordLite\session.bin`, creating the directory if needed.
 fn session_file_path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
-    let dir = PathBuf::from(base).join("DiscordNative");
+    let dir = PathBuf::from(base).join("DiscordLite");
     fs::create_dir_all(&dir).ok()?;
     Some(dir.join("session.bin"))
 }
 
+/// Resolves the legacy `%LOCALAPPDATA%\DiscordNative\session.bin` path (without creating it)
+/// for one-time seamless session migration.
+fn legacy_session_file_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("DiscordNative").join("session.bin"))
+}
+
 /// Encrypts `token` with Windows DPAPI (current-user scope, no UI prompt) and writes it
-/// atomically to `%LOCALAPPDATA%\DiscordNative\session.bin`.
+/// atomically to `%LOCALAPPDATA%\DiscordLite\session.bin`.
 ///
 /// Never writes plaintext tokens to disk. Logs a warning on failure without crashing.
 pub fn save_session_token(token: &str) {
@@ -55,13 +62,9 @@ pub fn save_session_token(token: &str) {
     }
 }
 
-/// Loads and decrypts the saved session token from `%LOCALAPPDATA%\DiscordNative\session.bin`.
-///
-/// Returns `None` if the file does not exist, is corrupt, exceeds `MAX_SESSION_FILE_BYTES`,
-/// or fails Windows DPAPI decryption (never panics).
-pub fn load_session_token() -> Option<String> {
-    let path = session_file_path()?;
-    let raw = fs::read(&path).ok()?;
+/// Reads and decrypts a single DPAPI-protected session file.
+fn read_session_from_path(path: &PathBuf) -> Option<String> {
+    let raw = fs::read(path).ok()?;
     if raw.len() <= SESSION_MAGIC.len() || raw.len() > MAX_SESSION_FILE_BYTES {
         return None;
     }
@@ -77,11 +80,35 @@ pub fn load_session_token() -> Option<String> {
     }
 }
 
-/// Removes `%LOCALAPPDATA%\DiscordNative\session.bin` (called on explicit logout or
-/// when Discord rejects a saved token with 401/4004).
+/// Loads and decrypts the saved session token from `%LOCALAPPDATA%\DiscordLite\session.bin`.
+///
+/// Falls back once to the legacy `%LOCALAPPDATA%\DiscordNative\session.bin` path if present
+/// and migrates it to `DiscordLite\session.bin` so existing logins stay intact.
+/// Returns `None` if no valid file exists or DPAPI decryption fails (never panics).
+pub fn load_session_token() -> Option<String> {
+    if let Some(path) = session_file_path()
+        && let Some(token) = read_session_from_path(&path)
+    {
+        return Some(token);
+    }
+    if let Some(legacy_path) = legacy_session_file_path()
+        && let Some(token) = read_session_from_path(&legacy_path)
+    {
+        save_session_token(&token);
+        let _ = fs::remove_file(legacy_path);
+        return Some(token);
+    }
+    None
+}
+
+/// Removes `%LOCALAPPDATA%\DiscordLite\session.bin` (and any legacy `DiscordNative\session.bin`)
+/// on explicit logout or when Discord rejects a saved token with 401/4004.
 pub fn clear_session_token() {
     if let Some(path) = session_file_path() {
         let _ = fs::remove_file(path);
+    }
+    if let Some(legacy_path) = legacy_session_file_path() {
+        let _ = fs::remove_file(legacy_path);
     }
 }
 

@@ -6,10 +6,12 @@ use std::thread;
 use eframe::egui;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
-use crate::auth_popup;
 use crate::dpapi;
 use crate::gateway;
-use crate::models::{GatewayVoiceSignal, NetCommand, NetEvent, is_valid_snowflake, validate_token};
+use crate::models::{
+    GatewayVoiceSignal, NetCommand, NetEvent, ScreenShareQuality, is_valid_snowflake,
+    validate_token,
+};
 use crate::remote_auth;
 use crate::rest::{self, DiscordRest, LoginOutcome};
 use crate::screen_share::{self, ScreenShareParams};
@@ -35,7 +37,7 @@ impl WorkerHandle {
         let internal_tx = cmd_tx.clone();
 
         thread::Builder::new()
-            .name("discord-native-worker".to_string())
+            .name("discord-lite-worker".to_string())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -89,6 +91,7 @@ struct PendingVoice {
     stream_rtc_channel_id: Option<String>,
     stream_token: Option<String>,
     stream_endpoint: Option<String>,
+    stream_quality: ScreenShareQuality,
     stream_launched: bool,
 }
 
@@ -261,53 +264,6 @@ async fn worker_loop(
                     .await;
                 });
             }
-            NetCommand::OpenAuthPopup => {
-                let emit_clone = emit.clone();
-                let tx_clone = internal_tx.clone();
-                emit(NetEvent::Status(
-                    "Đang mở cửa sổ đăng nhập Discord (hCaptcha)...".to_string(),
-                ));
-
-                tokio::spawn(async move {
-                    let res = tokio::task::spawn_blocking(|| -> Result<Option<String>, String> {
-                        let exe = std::env::current_exe()
-                            .map_err(|e| format!("Không tìm thấy file thực thi: {e}"))?;
-                        let output = std::process::Command::new(exe)
-                            .arg("--auth-popup")
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::null())
-                            .output()
-                            .map_err(|e| format!("Không mở được cửa sổ đăng nhập tạm: {e}"))?;
-
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        for line in stdout.lines() {
-                            if let Some(tok) = line.strip_prefix(auth_popup::AUTH_TOKEN_PREFIX) {
-                                let clean = tok.trim();
-                                if !clean.is_empty() {
-                                    return Ok(Some(clean.to_string()));
-                                }
-                            }
-                        }
-                        Ok(None)
-                    })
-                    .await;
-
-                    match res {
-                        Ok(Ok(Some(token))) => {
-                            let _ = tx_clone.try_send(NetCommand::Connect { token });
-                        }
-                        Ok(Ok(None)) => {
-                            emit_clone(NetEvent::Disconnected(
-                                "Cửa sổ đăng nhập đã đóng trước khi hoàn tất.".to_string(),
-                            ));
-                        }
-                        Ok(Err(e)) => emit_clone(NetEvent::Disconnected(e)),
-                        Err(e) => emit_clone(NetEvent::Disconnected(format!(
-                            "Lỗi luồng đăng nhập tạm: {e}"
-                        ))),
-                    }
-                });
-            }
             NetCommand::Logout => {
                 if let Ok(mut ss) = stream_shutdown.lock()
                     && let Some(tx) = ss.take()
@@ -421,7 +377,7 @@ async fn worker_loop(
                 });
                 emit(NetEvent::VoiceDisconnected(None));
             }
-            NetCommand::StartScreenShare => {
+            NetCommand::StartScreenShare { quality } => {
                 let Some(ref out_tx) = gw_outbound else {
                     emit(NetEvent::Error("Chưa kết nối Discord Gateway.".to_string()));
                     continue;
@@ -435,6 +391,7 @@ async fn worker_loop(
                         pv.stream_rtc_channel_id = None;
                         pv.stream_token = None;
                         pv.stream_endpoint = None;
+                        pv.stream_quality = quality;
                         pv.stream_launched = false;
                         (pv.guild_id.clone(), pv.channel_id.clone())
                     })
@@ -742,6 +699,7 @@ fn handle_voice_signal<F>(
                 session_id,
                 token,
                 endpoint,
+                quality: pv.stream_quality,
             })
         } else {
             None
