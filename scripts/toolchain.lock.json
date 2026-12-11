@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "rustup": {
+    "version": "1.29.3",
+    "url": "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-gnu/rustup-init.exe",
+    "sha256": "f6289656ce42e1099f3cbc6f10ef6321dfde54773faf599dd36fd3b1f07d9103"
+  },
+  "rust": {
+    "version": "1.99.0",
+    "host": "x86_64-pc-windows-gnu",
+    "profile": "minimal",
+    "components": [
+      "rustfmt",
+      "clippy"
+    ]
+  },
+  "mingw": {
+    "provider": "w64devkit",
+    "release_tag": "v2.12.0",
+    "asset_name": "w64devkit-x64-2.12.0.7z.exe",
+    "url": "https://github.com/skeeto/w64devkit/releases/download/v2.12.0/w64devkit-x64-2.12.0.7z.exe",
+    "sha256": "1d4842404cc394b15e49978707e8995c8ba29da366bcd2c34561381ddd556d5e"
+  }
+}
