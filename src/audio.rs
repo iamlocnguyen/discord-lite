@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use opus1::{Application, Channels, OpusDecoder, OpusEncoder, SampleRate};
 use tokio::sync::mpsc;
 
@@ -16,12 +17,52 @@ const OPUS_STEREO_SAMPLES: usize = OPUS_FRAME_SAMPLES * 2;
 /// Maximum buffered speaker samples (~200 ms stereo) to avoid latency drift.
 const MAX_PLAYBACK_BUFFER_SAMPLES: usize = OPUS_STEREO_SAMPLES * 10;
 
+/// Snapshot of available Windows WASAPI input and output device descriptions.
+#[derive(Debug, Clone, Default)]
+pub struct AudioDeviceInventory {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
+/// Enumerates active WASAPI microphone and speaker device names via `cpal 0.18`.
+///
+/// Uses `DeviceTrait::description()` (the non-deprecated `cpal 0.18` API) and deduplicates names.
+pub fn list_audio_devices() -> AudioDeviceInventory {
+    let host = cpal::default_host();
+    let mut inputs = Vec::new();
+    if let Ok(devs) = host.input_devices() {
+        for dev in devs {
+            if let Ok(desc) = dev.description() {
+                let name = desc.to_string();
+                if !name.is_empty() && !inputs.contains(&name) {
+                    inputs.push(name);
+                }
+            }
+        }
+    }
+    let mut outputs = Vec::new();
+    if let Ok(devs) = host.output_devices() {
+        for dev in devs {
+            if let Ok(desc) = dev.description() {
+                let name = desc.to_string();
+                if !name.is_empty() && !outputs.contains(&name) {
+                    outputs.push(name);
+                }
+            }
+        }
+    }
+    AudioDeviceInventory { inputs, outputs }
+}
+
 /// Holds the active Windows WASAPI microphone and speaker streams.
 ///
 /// Dropping `AudioEngine` stops and releases both hardware audio devices cleanly.
 pub struct AudioEngine {
-    _input_stream: Option<Stream>,
-    _output_stream: Option<Stream>,
+    input_stream: Mutex<Option<Stream>>,
+    output_stream: Mutex<Option<Stream>>,
+    mic_tx: mpsc::Sender<Vec<u8>>,
+    muted: Arc<AtomicBool>,
+    local_speaking: Arc<AtomicBool>,
     playback_buf: Arc<Mutex<VecDeque<f32>>>,
     decoders: Mutex<HashMap<u32, OpusDecoder>>,
     deafened: Arc<AtomicBool>,
@@ -30,21 +71,48 @@ pub struct AudioEngine {
 impl AudioEngine {
     /// Initializes default WASAPI microphone capture and speaker playback.
     ///
-    /// Returns `(AudioEngine, mic_opus_rx)` where `mic_opus_rx` yields 20 ms Opus-encoded
-    /// packets ready for DAVE + RTP encryption. If either mic or speaker is missing,
-    /// continues gracefully with the available device instead of crashing.
+    /// Delegates to [`Self::start_with_devices`] using OS default devices.
+    #[allow(dead_code)]
     pub fn start(
         muted: Arc<AtomicBool>,
         deafened: Arc<AtomicBool>,
+    ) -> Result<(Self, mpsc::Receiver<Vec<u8>>), String> {
+        Self::start_with_devices(muted, deafened, None, None)
+    }
+
+    /// Initializes WASAPI microphone capture and speaker playback for the chosen device names.
+    ///
+    /// Falls back to OS default devices if a saved device name is missing or unplugged.
+    ///
+    /// # Errors
+    /// Returns a Vietnamese error message if neither input nor output WASAPI device can open.
+    pub fn start_with_devices(
+        muted: Arc<AtomicBool>,
+        deafened: Arc<AtomicBool>,
+        input_name: Option<&str>,
+        output_name: Option<&str>,
     ) -> Result<(Self, mpsc::Receiver<Vec<u8>>), String> {
         let host = cpal::default_host();
         let (mic_tx, mic_rx) = mpsc::channel::<Vec<u8>>(32);
         let playback_buf: Arc<Mutex<VecDeque<f32>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(MAX_PLAYBACK_BUFFER_SAMPLES)));
+        let local_speaking = Arc::new(AtomicBool::new(false));
 
-        let input_stream = build_input_stream(&host, mic_tx, Arc::clone(&muted)).ok();
-        let output_stream =
-            build_output_stream(&host, Arc::clone(&playback_buf), Arc::clone(&deafened)).ok();
+        let input_stream = build_input_stream(
+            &host,
+            input_name,
+            mic_tx.clone(),
+            Arc::clone(&muted),
+            Arc::clone(&local_speaking),
+        )
+        .ok();
+        let output_stream = build_output_stream(
+            &host,
+            output_name,
+            Arc::clone(&playback_buf),
+            Arc::clone(&deafened),
+        )
+        .ok();
 
         if input_stream.is_none() && output_stream.is_none() {
             return Err("Không tìm thấy thiết bị Micro hoặc Loa mặc định trên Windows.".to_string());
@@ -59,14 +127,83 @@ impl AudioEngine {
 
         Ok((
             Self {
-                _input_stream: input_stream,
-                _output_stream: output_stream,
+                input_stream: Mutex::new(input_stream),
+                output_stream: Mutex::new(output_stream),
+                mic_tx,
+                muted,
+                local_speaking,
                 playback_buf,
                 decoders: Mutex::new(HashMap::new()),
                 deafened,
             },
             mic_rx,
         ))
+    }
+
+    /// Hot-swaps the active WASAPI input and output devices without dropping the voice call.
+    ///
+    /// Releases previous hardware stream handles before opening the newly selected devices
+    /// so Windows WASAPI never conflicts on re-opened devices.
+    pub fn switch_devices(
+        &self,
+        input_name: Option<&str>,
+        output_name: Option<&str>,
+    ) -> Result<(), String> {
+        let host = cpal::default_host();
+
+        // Drop existing streams first so Windows releases exclusive/shared device handles cleanly.
+        if let Ok(mut guard) = self.input_stream.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.output_stream.lock() {
+            *guard = None;
+        }
+        self.local_speaking.store(false, Ordering::Relaxed);
+
+        let new_in = build_input_stream(
+            &host,
+            input_name,
+            self.mic_tx.clone(),
+            Arc::clone(&self.muted),
+            Arc::clone(&self.local_speaking),
+        );
+        let new_out = build_output_stream(
+            &host,
+            output_name,
+            Arc::clone(&self.playback_buf),
+            Arc::clone(&self.deafened),
+        );
+
+        let mut errs = Vec::new();
+        match new_in {
+            Ok(s) => {
+                let _ = s.play();
+                if let Ok(mut guard) = self.input_stream.lock() {
+                    *guard = Some(s);
+                }
+            }
+            Err(e) => errs.push(format!("Micro: {e}")),
+        }
+        match new_out {
+            Ok(s) => {
+                let _ = s.play();
+                if let Ok(mut guard) = self.output_stream.lock() {
+                    *guard = Some(s);
+                }
+            }
+            Err(e) => errs.push(format!("Loa: {e}")),
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join(" | "))
+        }
+    }
+
+    /// Returns `true` while local microphone audio exceeds the speech threshold and is unmuted.
+    pub fn is_local_speaking(&self) -> bool {
+        !self.muted.load(Ordering::Relaxed) && self.local_speaking.load(Ordering::Relaxed)
     }
 
     /// Decodes an incoming Opus packet for `ssrc` and mixes it into the speaker buffer.
@@ -101,14 +238,43 @@ impl AudioEngine {
     }
 }
 
-/// Opens the default WASAPI microphone, resamples to 48 kHz stereo, and encodes 20 ms Opus frames.
+/// Resolves the preferred WASAPI input device by description, falling back to OS default.
+fn resolve_input_device(host: &cpal::Host, preferred: Option<&str>) -> Option<Device> {
+    if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(devs) = host.input_devices()
+    {
+        for dev in devs {
+            if dev.description().is_ok_and(|d| d.to_string() == target) {
+                return Some(dev);
+            }
+        }
+    }
+    host.default_input_device()
+}
+
+/// Resolves the preferred WASAPI output device by description, falling back to OS default.
+fn resolve_output_device(host: &cpal::Host, preferred: Option<&str>) -> Option<Device> {
+    if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(devs) = host.output_devices()
+    {
+        for dev in devs {
+            if dev.description().is_ok_and(|d| d.to_string() == target) {
+                return Some(dev);
+            }
+        }
+    }
+    host.default_output_device()
+}
+
+/// Opens the selected (or default) WASAPI microphone, resamples to 48 kHz stereo, and encodes 20 ms Opus frames.
 fn build_input_stream(
     host: &cpal::Host,
+    preferred_device: Option<&str>,
     mic_tx: mpsc::Sender<Vec<u8>>,
     muted: Arc<AtomicBool>,
+    local_speaking: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
-    let device = host
-        .default_input_device()
+    let device = resolve_input_device(host, preferred_device)
         .ok_or_else(|| "No default input device".to_string())?;
     let supported = device
         .default_input_config()
@@ -127,6 +293,7 @@ fn build_input_stream(
         pcm_48k: Vec::with_capacity(OPUS_STEREO_SAMPLES * 2),
         out_buf: [0u8; 1276],
         resample_pos: 0.0,
+        last_voice_at: None,
     }));
 
     let err_fn = |err| tracing::warn!(error = %err, "WASAPI input stream error");
@@ -134,11 +301,12 @@ fn build_input_stream(
     match sample_format {
         SampleFormat::F32 => {
             let st = Arc::clone(&state);
+            let spk = Arc::clone(&local_speaking);
             device
                 .build_input_stream(
                     config,
                     move |data: &[f32], _| {
-                        process_mic_samples(data, in_channels, in_rate, &muted, &st, &mic_tx);
+                        process_mic_samples(data, in_channels, in_rate, &muted, &spk, &st, &mic_tx);
                     },
                     err_fn,
                     None,
@@ -147,13 +315,14 @@ fn build_input_stream(
         }
         SampleFormat::I16 => {
             let st = Arc::clone(&state);
+            let spk = Arc::clone(&local_speaking);
             device
                 .build_input_stream(
                     config,
                     move |data: &[i16], _| {
                         let f32_data: Vec<f32> =
                             data.iter().map(|&s| f32::from(s) / 32768.0).collect();
-                        process_mic_samples(&f32_data, in_channels, in_rate, &muted, &st, &mic_tx);
+                        process_mic_samples(&f32_data, in_channels, in_rate, &muted, &spk, &st, &mic_tx);
                     },
                     err_fn,
                     None,
@@ -162,6 +331,7 @@ fn build_input_stream(
         }
         SampleFormat::U16 => {
             let st = Arc::clone(&state);
+            let spk = Arc::clone(&local_speaking);
             device
                 .build_input_stream(
                     config,
@@ -170,7 +340,7 @@ fn build_input_stream(
                             .iter()
                             .map(|&s| (f32::from(s) - 32768.0) / 32768.0)
                             .collect();
-                        process_mic_samples(&f32_data, in_channels, in_rate, &muted, &st, &mic_tx);
+                        process_mic_samples(&f32_data, in_channels, in_rate, &muted, &spk, &st, &mic_tx);
                     },
                     err_fn,
                     None,
@@ -186,25 +356,43 @@ struct MicEncoderState {
     pcm_48k: Vec<f32>,
     out_buf: [u8; 1276],
     resample_pos: f64,
+    last_voice_at: Option<Instant>,
 }
 
-/// Converts captured microphone frames to 48 kHz stereo `f32`, encodes 20 ms Opus packets,
-/// and forwards them non-blockingly to the UDP sender task.
+/// Converts captured microphone frames to 48 kHz stereo `f32`, updates local VAD speaking flag,
+/// encodes 20 ms Opus packets, and forwards them non-blockingly to the UDP sender task.
 fn process_mic_samples(
     samples: &[f32],
     in_channels: usize,
     in_rate: u32,
     muted: &AtomicBool,
+    local_speaking: &AtomicBool,
     state: &Mutex<MicEncoderState>,
     mic_tx: &mpsc::Sender<Vec<u8>>,
 ) {
     if muted.load(Ordering::Relaxed) || samples.is_empty() {
+        local_speaking.store(false, Ordering::Relaxed);
         return;
     }
+
+    // Simple RMS voice activity detection with 300 ms holdover for smooth green speaking ring.
+    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+    let rms = (sum_sq / samples.len() as f32).sqrt();
 
     let Ok(mut st) = state.lock() else {
         return;
     };
+
+    let now = Instant::now();
+    if rms > 0.015 {
+        st.last_voice_at = Some(now);
+        local_speaking.store(true, Ordering::Relaxed);
+    } else {
+        let active = st
+            .last_voice_at
+            .is_some_and(|t| now.duration_since(t).as_millis() < 300);
+        local_speaking.store(active, Ordering::Relaxed);
+    }
 
     let frames = samples.len() / in_channels;
     if frames == 0 {
@@ -240,14 +428,14 @@ fn process_mic_samples(
     }
 }
 
-/// Opens the default WASAPI speaker stream and drains decoded 48 kHz stereo PCM frames.
+/// Opens the selected (or default) WASAPI speaker stream and drains decoded 48 kHz stereo PCM frames.
 fn build_output_stream(
     host: &cpal::Host,
+    preferred_device: Option<&str>,
     playback_buf: Arc<Mutex<VecDeque<f32>>>,
     deafened: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
-    let device = host
-        .default_output_device()
+    let device = resolve_output_device(host, preferred_device)
         .ok_or_else(|| "No default output device".to_string())?;
     let supported = device
         .default_output_config()

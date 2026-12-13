@@ -1,15 +1,19 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
+use crate::demo;
 use crate::dpapi;
 use crate::gateway;
 use crate::models::{
-    GatewayVoiceSignal, NetCommand, NetEvent, ScreenShareQuality, is_valid_snowflake,
+    GatewayVoiceSignal, GuildRole, NetCommand, NetEvent, PresenceStatus, RelationshipAction,
+    ScreenShareQuality, UserProfileSummary, is_valid_snowflake, validate_custom_status,
     validate_token,
 };
 use crate::remote_auth;
@@ -29,9 +33,9 @@ pub struct WorkerHandle {
 impl WorkerHandle {
     /// Spawns a dedicated background OS thread running a 2-thread `tokio` runtime.
     ///
-    /// On startup, automatically restores any DPAPI-encrypted saved session; if none exists,
-    /// starts a Discord Remote Auth v2 QR session immediately for the login screen.
-    pub fn spawn(ctx: egui::Context) -> Self {
+    /// In normal mode, auto-restores any DPAPI-encrypted session or starts Remote Auth v2 QR.
+    /// When `demo_mode` is `true`, runs offline in-memory simulation for safe GUI verification.
+    pub fn spawn(ctx: egui::Context, demo_mode: bool) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::channel::<NetCommand>(64);
         let (event_tx, event_rx) = mpsc::channel::<NetEvent>();
         let internal_tx = cmd_tx.clone();
@@ -45,7 +49,13 @@ impl WorkerHandle {
                     .build();
 
                 match rt {
-                    Ok(runtime) => runtime.block_on(worker_loop(cmd_rx, internal_tx, event_tx, ctx)),
+                    Ok(runtime) => runtime.block_on(worker_loop(
+                        cmd_rx,
+                        internal_tx,
+                        event_tx,
+                        ctx,
+                        demo_mode,
+                    )),
                     Err(e) => {
                         let _ = event_tx.send(NetEvent::Error(format!(
                             "Không thể khởi tạo Tokio runtime: {e}"
@@ -101,6 +111,7 @@ async fn worker_loop(
     internal_tx: tokio_mpsc::Sender<NetCommand>,
     event_tx: Sender<NetEvent>,
     ctx: egui::Context,
+    demo_mode: bool,
 ) {
     let mut rest: Option<DiscordRest> = None;
     let mut gw_shutdown: Option<watch::Sender<bool>> = None;
@@ -111,11 +122,22 @@ async fn worker_loop(
     let pending_voice: Arc<Mutex<PendingVoice>> = Arc::new(Mutex::new(PendingVoice::default()));
     let voice_muted = Arc::new(AtomicBool::new(false));
     let voice_deafened = Arc::new(AtomicBool::new(false));
+    let (audio_devices_tx, audio_devices_rx) =
+        watch::channel::<(Option<String>, Option<String>)>((None, None));
+    let mut preferred_status = PresenceStatus::Online;
+    let mut preferred_custom_status = String::new();
+    let mut last_presence_sent: Option<Instant> = None;
+    let mut typing_cooldowns: HashMap<String, Instant> = HashMap::new();
 
     let emit = move |ev: NetEvent| {
         let _ = event_tx.send(ev);
         ctx.request_repaint();
     };
+
+    if demo_mode {
+        demo::run_demo_worker(cmd_rx, emit).await;
+        return;
+    }
 
     // Auto-restore encrypted DPAPI session on startup, or immediately fetch a QR code.
     if let Some(saved) = dpapi::load_session_token() {
@@ -168,10 +190,15 @@ async fn worker_loop(
                 let ss_signal = Arc::clone(&stream_shutdown);
                 let muted_signal = Arc::clone(&voice_muted);
                 let deaf_signal = Arc::clone(&voice_deafened);
+                let dev_rx_signal = audio_devices_rx.clone();
+                let init_status = preferred_status;
+                let init_custom = preferred_custom_status.clone();
 
                 tokio::spawn(async move {
                     gateway::run_gateway(
                         clean_token,
+                        init_status,
+                        init_custom,
                         out_rx,
                         stop_rx,
                         move |ev| {
@@ -201,6 +228,7 @@ async fn worker_loop(
                                 &ss_signal,
                                 &muted_signal,
                                 &deaf_signal,
+                                &dev_rx_signal,
                                 emit_voice.clone(),
                             );
                         },
@@ -482,17 +510,55 @@ async fn worker_loop(
                     }
                 });
             }
-            NetCommand::LoadMessages { channel_id } => {
+            NetCommand::LoadMessages { op_id, channel_id } => {
                 let Some(client) = rest.clone() else {
                     continue;
                 };
+                let self_id = pending_voice
+                    .lock()
+                    .ok()
+                    .map(|pv| pv.self_user_id.clone())
+                    .unwrap_or_default();
                 let emit_clone = emit.clone();
                 tokio::spawn(async move {
-                    match client.fetch_messages(&channel_id, 50).await {
+                    match client.fetch_messages(&channel_id, None, 50, &self_id).await {
                         Ok(messages) => {
                             emit_clone(NetEvent::MessagesLoaded {
+                                op_id,
                                 channel_id,
                                 messages,
+                            });
+                        }
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::LoadOlderMessages {
+                op_id,
+                channel_id,
+                before_id,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let self_id = pending_voice
+                    .lock()
+                    .ok()
+                    .map(|pv| pv.self_user_id.clone())
+                    .unwrap_or_default();
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client
+                        .fetch_messages(&channel_id, Some(&before_id), 50, &self_id)
+                        .await
+                    {
+                        Ok(messages) => {
+                            let has_more = messages.len() >= 50;
+                            emit_clone(NetEvent::OlderMessagesLoaded {
+                                op_id,
+                                channel_id,
+                                messages,
+                                has_more,
                             });
                         }
                         Err(e) => emit_clone(NetEvent::Error(e)),
@@ -502,6 +568,8 @@ async fn worker_loop(
             NetCommand::SendMessage {
                 channel_id,
                 content,
+                reply_to_message_id,
+                attachment_paths,
             } => {
                 let Some(client) = rest.clone() else {
                     emit(NetEvent::Error("Chưa kết nối tới Discord.".to_string()));
@@ -509,8 +577,399 @@ async fn worker_loop(
                 };
                 let emit_clone = emit.clone();
                 tokio::spawn(async move {
-                    match client.send_message(&channel_id, &content).await {
+                    match client
+                        .send_message(
+                            &channel_id,
+                            &content,
+                            reply_to_message_id.as_deref(),
+                            &attachment_paths,
+                        )
+                        .await
+                    {
                         Ok(()) => emit_clone(NetEvent::MessageSent { channel_id }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::EditMessage {
+                channel_id,
+                message_id,
+                content,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = client.edit_message(&channel_id, &message_id, &content).await {
+                        emit_clone(NetEvent::Error(e));
+                    }
+                });
+            }
+            NetCommand::DeleteMessage {
+                channel_id,
+                message_id,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = client.delete_message(&channel_id, &message_id).await {
+                        emit_clone(NetEvent::Error(e));
+                    }
+                });
+            }
+            NetCommand::ToggleReaction {
+                channel_id,
+                message_id,
+                emoji,
+                add,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = client
+                        .set_reaction(&channel_id, &message_id, &emoji, add)
+                        .await
+                    {
+                        emit_clone(NetEvent::Error(e));
+                    }
+                });
+            }
+            NetCommand::SendTyping { channel_id } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let now = Instant::now();
+                if typing_cooldowns
+                    .get(&channel_id)
+                    .is_some_and(|prev| now.duration_since(*prev) < Duration::from_secs(8))
+                {
+                    continue;
+                }
+                typing_cooldowns.insert(channel_id.clone(), now);
+                tokio::spawn(async move {
+                    client.send_typing(&channel_id).await;
+                });
+            }
+            NetCommand::AckMessage {
+                channel_id,
+                message_id,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    if client.ack_message(&channel_id, &message_id).await.is_ok() {
+                        emit_clone(NetEvent::ChannelAcked {
+                            channel_id,
+                            message_id,
+                        });
+                    }
+                });
+            }
+            NetCommand::LoadMessagesAround {
+                op_id,
+                channel_id,
+                around_id,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let self_id = pending_voice
+                    .lock()
+                    .ok()
+                    .map(|pv| pv.self_user_id.clone())
+                    .unwrap_or_default();
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client
+                        .fetch_messages_around(&channel_id, &around_id, 50, &self_id)
+                        .await
+                    {
+                        Ok(messages) => {
+                            let has_more = messages.len() >= 50;
+                            emit_clone(NetEvent::MessagesAroundLoaded {
+                                op_id,
+                                channel_id,
+                                focus_message_id: around_id,
+                                messages,
+                                has_more_before: has_more,
+                                has_more_after: true,
+                            });
+                        }
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::LoadPinnedMessages { op_id, channel_id } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let self_id = pending_voice
+                    .lock()
+                    .ok()
+                    .map(|pv| pv.self_user_id.clone())
+                    .unwrap_or_default();
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client.fetch_pinned_messages(&channel_id, &self_id).await {
+                        Ok(messages) => emit_clone(NetEvent::PinnedMessagesLoaded {
+                            op_id,
+                            channel_id,
+                            messages,
+                        }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::PinMessage {
+                channel_id,
+                message_id,
+                pin,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client.set_message_pinned(&channel_id, &message_id, pin).await {
+                        Ok(()) => emit_clone(NetEvent::ChannelPinsUpdated { channel_id }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::SearchMessages {
+                op_id,
+                guild_id,
+                channel_id,
+                query,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let self_id = pending_voice
+                    .lock()
+                    .ok()
+                    .map(|pv| pv.self_user_id.clone())
+                    .unwrap_or_default();
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client
+                        .search_messages(guild_id.as_deref(), &channel_id, &query, &self_id)
+                        .await
+                    {
+                        Ok((total_results, messages)) => emit_clone(NetEvent::SearchResultsLoaded {
+                            op_id,
+                            channel_id,
+                            query,
+                            total_results,
+                            messages,
+                        }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::SetPresence {
+                status,
+                custom_status,
+            } => {
+                let validated_custom = match validate_custom_status(&custom_status) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        emit(NetEvent::Error(e));
+                        continue;
+                    }
+                };
+                preferred_status = status;
+                preferred_custom_status = validated_custom.clone();
+                let now = Instant::now();
+                // Debounce Op 3 presence updates to stay safely under Gateway rate limits.
+                if last_presence_sent
+                    .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(2))
+                {
+                    continue;
+                }
+                last_presence_sent = Some(now);
+                if let Some(ref out_tx) = gw_outbound {
+                    let op3 = serde_json::json!({
+                        "op": 3,
+                        "d": gateway::build_presence_d(status, &validated_custom),
+                    });
+                    let _ = out_tx.try_send(op3);
+                }
+            }
+            NetCommand::SetAudioDevices {
+                input_device,
+                output_device,
+            } => {
+                let _ = audio_devices_tx.send((input_device, output_device));
+            }
+            NetCommand::MarkGuildRead { channels } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    let channel_ids: Vec<String> =
+                        channels.iter().map(|(cid, _)| cid.clone()).collect();
+                    match client.mark_guild_read(&channels).await {
+                        Ok(()) => emit_clone(NetEvent::GuildMarkedRead { channel_ids }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::SetGuildMuted { guild_id, muted } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client.set_guild_muted(&guild_id, muted).await {
+                        Ok(()) => emit_clone(NetEvent::GuildMutedUpdated { guild_id, muted }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::SetChannelMuted {
+                guild_id,
+                channel_id,
+                muted,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client.set_channel_muted(&guild_id, &channel_id, muted).await {
+                        Ok(()) => emit_clone(NetEvent::ChannelMutedUpdated {
+                            guild_id,
+                            channel_id,
+                            muted,
+                        }),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::CreateThreadFromMessage {
+                channel_id,
+                message_id,
+                name,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client
+                        .create_thread_from_message(&channel_id, &message_id, &name)
+                        .await
+                    {
+                        Ok(thread) => {
+                            // UI resolves the parent guild from `thread.parent_id` when Gateway hasn't emitted yet.
+                            emit_clone(NetEvent::ThreadCreated {
+                                guild_id: String::new(),
+                                thread,
+                            });
+                        }
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::UpdateRelationship { user_id, action } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    let res = match action {
+                        RelationshipAction::SendRequest { username } => {
+                            client.send_friend_request(&username).await
+                        }
+                        RelationshipAction::Accept => {
+                            let Some(uid) = user_id else {
+                                emit_clone(NetEvent::Error("Thiếu User ID.".to_string()));
+                                return;
+                            };
+                            client.accept_friend_request(&uid).await
+                        }
+                        RelationshipAction::Block => {
+                            let Some(uid) = user_id else {
+                                emit_clone(NetEvent::Error("Thiếu User ID.".to_string()));
+                                return;
+                            };
+                            client.block_user(&uid).await
+                        }
+                        RelationshipAction::RemoveOrDecline => {
+                            let Some(uid) = user_id else {
+                                emit_clone(NetEvent::Error("Thiếu User ID.".to_string()));
+                                return;
+                            };
+                            client.remove_relationship(&uid).await
+                        }
+                    };
+                    if let Err(e) = res {
+                        emit_clone(NetEvent::Error(e));
+                    }
+                });
+            }
+            NetCommand::CreateGroupDm {
+                recipient_ids,
+                name,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client
+                        .create_group_dm(&recipient_ids, name.as_deref())
+                        .await
+                    {
+                        Ok(ch) => emit_clone(NetEvent::DmChannelOpened(ch)),
+                        Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::FetchUserProfile {
+                op_id,
+                guild_id,
+                user_id,
+            } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    let bio = client
+                        .fetch_user_profile_bio(&user_id, guild_id.as_deref())
+                        .await;
+                    emit_clone(NetEvent::UserProfileLoaded {
+                        op_id,
+                        profile: UserProfileSummary {
+                            user_id,
+                            username: String::new(),
+                            bio,
+                            custom_status: None,
+                            roles: Vec::<GuildRole>::new(),
+                            relationship: None,
+                            status: PresenceStatus::Unknown,
+                        },
+                    });
+                });
+            }
+            NetCommand::OpenDmWithUser { user_id } => {
+                let Some(client) = rest.clone() else {
+                    continue;
+                };
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    match client.open_dm_channel(&user_id).await {
+                        Ok(ch) => emit_clone(NetEvent::DmChannelOpened(ch)),
                         Err(e) => emit_clone(NetEvent::Error(e)),
                     }
                 });
@@ -568,6 +1027,7 @@ fn send_voice_state_flags(
 
 /// Pairs `VOICE_STATE_UPDATE` / `VOICE_SERVER_UPDATE` (for voice calls) and
 /// `STREAM_CREATE` / `STREAM_SERVER_UPDATE` (for Go Live screen sharing).
+#[allow(clippy::too_many_arguments)]
 fn handle_voice_signal<F>(
     sig: GatewayVoiceSignal,
     pending_voice: &Mutex<PendingVoice>,
@@ -575,6 +1035,7 @@ fn handle_voice_signal<F>(
     stream_shutdown: &Mutex<Option<watch::Sender<bool>>>,
     muted: &Arc<AtomicBool>,
     deafened: &Arc<AtomicBool>,
+    audio_devices_rx: &watch::Receiver<(Option<String>, Option<String>)>,
     emit: F,
 ) where
     F: Fn(NetEvent) + Send + Sync + 'static,
@@ -718,8 +1179,9 @@ fn handle_voice_signal<F>(
         }
         let m = Arc::clone(muted);
         let d = Arc::clone(deafened);
+        let dev_rx = audio_devices_rx.clone();
         tokio::spawn(async move {
-            voice::run_voice_session(params, m, d, stop_rx, emit).await;
+            voice::run_voice_session(params, m, d, dev_rx, stop_rx, emit).await;
         });
     } else if let Some(s_params) = maybe_stream {
         let (stop_tx, stop_rx) = watch::channel(false);

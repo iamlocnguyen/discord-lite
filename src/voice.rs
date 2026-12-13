@@ -46,6 +46,7 @@ pub async fn run_voice_session<F>(
     params: VoiceConnectParams,
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
+    mut audio_devices_rx: watch::Receiver<(Option<String>, Option<String>)>,
     mut shutdown_rx: watch::Receiver<bool>,
     emit: F,
 ) where
@@ -110,6 +111,10 @@ pub async fn run_voice_session<F>(
     let mut udp_socket: Option<Arc<UdpSocket>> = None;
     let mut remote_udp_addr: Option<SocketAddr> = None;
     let mut media_shutdown_tx: Option<watch::Sender<bool>> = None;
+    let mut active_audio: Option<Arc<AudioEngine>> = None;
+    let mut local_speak_tick = tokio::time::interval(Duration::from_millis(120));
+    local_speak_tick.tick().await;
+    let mut last_local_speaking = false;
 
     loop {
         tokio::select! {
@@ -121,6 +126,31 @@ pub async fn run_voice_session<F>(
                     let _ = write.send(WsMessage::Close(None)).await;
                     emit(NetEvent::VoiceDisconnected(None));
                     return;
+                }
+            }
+            Ok(()) = audio_devices_rx.changed() => {
+                let (in_dev, out_dev) = audio_devices_rx.borrow().clone();
+                if let Some(ref engine) = active_audio {
+                    let eng = Arc::clone(engine);
+                    let res = tokio::task::spawn_blocking(move || {
+                        eng.switch_devices(in_dev.as_deref(), out_dev.as_deref())
+                    })
+                    .await;
+                    if let Ok(Err(e)) = res {
+                        emit(NetEvent::Error(format!("Lỗi chuyển thiết bị âm thanh: {e}")));
+                    }
+                }
+            }
+            _ = local_speak_tick.tick(), if active_audio.is_some() => {
+                if let Some(ref engine) = active_audio {
+                    let now_speaking = engine.is_local_speaking();
+                    if now_speaking != last_local_speaking {
+                        last_local_speaking = now_speaking;
+                        emit(NetEvent::VoiceSpeaking {
+                            user_id: params.user_id.clone(),
+                            speaking: now_speaking,
+                        });
+                    }
                 }
             }
             _ = heartbeat_tick.tick() => {
@@ -248,14 +278,22 @@ pub async fn run_voice_session<F>(
                                     let (m_tx, m_rx) = watch::channel(false);
                                     media_shutdown_tx = Some(m_tx);
 
-                                    match AudioEngine::start(Arc::clone(&muted), Arc::clone(&deafened)) {
+                                    let (in_dev, out_dev) = audio_devices_rx.borrow().clone();
+                                    match AudioEngine::start_with_devices(
+                                        Arc::clone(&muted),
+                                        Arc::clone(&deafened),
+                                        in_dev.as_deref(),
+                                        out_dev.as_deref(),
+                                    ) {
                                         Ok((engine, mic_rx)) => {
+                                            let eng_arc = Arc::new(engine);
+                                            active_audio = Some(Arc::clone(&eng_arc));
                                             spawn_media_loops(
                                                 sock,
                                                 remote,
                                                 my_ssrc,
                                                 secret_key,
-                                                Arc::new(engine),
+                                                eng_arc,
                                                 mic_rx,
                                                 Arc::clone(&dave),
                                                 Arc::clone(&ssrc_to_user),
@@ -274,15 +312,23 @@ pub async fn run_voice_session<F>(
                                     }
                                 }
                             }
-                            // Op 5: Speaking -> map other participants' SSRC to user_id for DAVE decryption
+                            // Op 5: Speaking -> map other participants' SSRC to user_id and notify UI speaking ring
                             5 => {
                                 if let (Some(uid_str), Some(ssrc)) = (
                                     d.get("user_id").and_then(Value::as_str),
                                     d.get("ssrc").and_then(Value::as_u64),
-                                ) && let Ok(uid) = uid_str.parse::<u64>()
-                                    && let Ok(mut map) = ssrc_to_user.lock()
-                                {
-                                    map.insert(ssrc as u32, uid);
+                                ) {
+                                    if let Ok(uid) = uid_str.parse::<u64>()
+                                        && let Ok(mut map) = ssrc_to_user.lock()
+                                    {
+                                        map.insert(ssrc as u32, uid);
+                                    }
+                                    let is_speaking =
+                                        d.get("speaking").and_then(Value::as_u64).unwrap_or(0) != 0;
+                                    emit(NetEvent::VoiceSpeaking {
+                                        user_id: uid_str.to_string(),
+                                        speaking: is_speaking,
+                                    });
                                 }
                             }
                             // Op 21: DAVE Prepare Transition
