@@ -7,11 +7,71 @@ use eframe::egui::{
 use crate::models::{MAX_MESSAGE_LEN, NetCommand};
 use crate::win_shell::pick_attachment_file;
 
+use std::time::Duration;
+
 use super::theme::{
-    BG_ACTIVE, BG_CHAT, BG_RAIL, BG_SIDEBAR, BG_SURFACE, BLURPLE, TEXT_ERROR, TEXT_LINK,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_WARNING,
+    BG_ACTIVE, BG_CHAT, BG_HOVER, BG_RAIL, BG_SIDEBAR, BG_SURFACE, BLURPLE, DiscordIcon,
+    TEXT_BODY, TEXT_ERROR, TEXT_LINK, TEXT_MUTED, TEXT_MUTED_DIM, TEXT_PRIMARY, TEXT_WARNING,
+    icon_button, paint_icon,
 };
 use super::{ActiveView, ComposerMode, DiscordLiteApp, QUICK_EMOJIS};
+
+/// Updates `ime_composing` from a slice of frame `egui::Event`s and reports whether an IME
+/// commit occurred in this exact frame so a paired `Enter` keypress never submits prematurely.
+pub(super) fn track_ime_in_events(events: &[Event], ime_composing: &mut bool) -> bool {
+    let mut committed_this_frame = false;
+    for ev in events {
+        if let Event::Ime(ime_ev) = ev {
+            match ime_ev {
+                egui::ImeEvent::Preedit { text, .. } => {
+                    *ime_composing = !text.is_empty();
+                }
+                egui::ImeEvent::Commit(_) => {
+                    *ime_composing = false;
+                    committed_this_frame = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    committed_this_frame
+}
+
+/// Consumes an unmodified `Enter` key press from the frame event queue without consuming `Shift+Enter`.
+pub(super) fn consume_plain_enter(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        let mut hit = false;
+        i.events.retain(|ev| {
+            if let Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+                && !modifiers.shift
+                && !modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.command
+            {
+                hit = true;
+                false
+            } else {
+                true
+            }
+        });
+        hit
+    })
+}
+
+/// Shared IME-safe Enter-to-send handler for both the main chat composer and the Thread drawer.
+pub(super) fn update_ime_and_consume_enter(
+    ctx: &egui::Context,
+    ime_composing: &mut bool,
+    can_consume_enter: bool,
+) -> bool {
+    let committed_this_frame = ctx.input(|i| track_ime_in_events(&i.events, ime_composing));
+    can_consume_enter && !*ime_composing && !committed_this_frame && consume_plain_enter(ctx)
+}
 
 const EMOJI_SHORTCODES: [(&str, &str); 24] = [
     ("thumbsup", "👍"),
@@ -93,9 +153,10 @@ fn detect_autocomplete_trigger(text: &str, byte_cursor: usize) -> Option<(usize,
 }
 
 impl DiscordLiteApp {
-    /// Renders the typing indicator bar directly above the unified Discord composer pill.
-    pub(super) fn render_typing_bar(&self, ui: &mut egui::Ui) {
+    /// Renders Discord's slim footer row under the composer pill with animated pulsing typing dots.
+    pub(super) fn render_typing_bar(&self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let Some(ref cid) = self.selected_channel_id else {
+            ui.add_space(18.0);
             return;
         };
         let names: Vec<&str> = self
@@ -104,17 +165,32 @@ impl DiscordLiteApp {
             .map(|list| list.iter().map(|(_, n, _)| n.as_str()).collect())
             .unwrap_or_default();
         if !names.is_empty() {
-            let txt = if names.len() == 1 {
-                format!("● {} đang nhập...", names[0])
-            } else {
-                format!("● {} đang nhập...", names.join(", "))
-            };
+            let t = ctx.input(|i| i.time);
+            ctx.request_repaint_after(Duration::from_millis(180));
             ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(txt).size(11.5).strong().color(TEXT_MUTED));
+                ui.set_height(18.0);
+                ui.add_space(6.0);
+                let (dots_rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 14.0), egui::Sense::hover());
+                for idx in 0..3 {
+                    let phase = (t * 5.0 - (idx as f64) * 0.7).sin() as f32;
+                    let r = 2.0 + 0.8 * phase.max(0.0);
+                    let alpha = (140.0 + 115.0 * phase.max(0.0)) as u8;
+                    let cx = dots_rect.left() + 4.0 + (idx as f32) * 8.0;
+                    ui.painter().circle_filled(
+                        eframe::egui::Pos2::new(cx, dots_rect.center().y),
+                        r,
+                        Color32::from_rgba_unmultiplied(242, 243, 245, alpha),
+                    );
+                }
+                let txt = if names.len() == 1 {
+                    format!("{} đang nhập...", names[0])
+                } else {
+                    format!("{} đang nhập...", names.join(", "))
+                };
+                ui.label(RichText::new(txt).size(11.5).strong().color(TEXT_BODY));
             });
         } else {
-            ui.add_space(4.0);
+            ui.add_space(18.0);
         }
     }
 
@@ -141,13 +217,26 @@ impl DiscordLiteApp {
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                            paint_icon(ui.painter(), ir, DiscordIcon::Reply, Color32::from_rgb(160, 185, 255), 1.4);
                             ui.label(
-                                RichText::new(format!("↳ Đang trả lời {author_name}: {snippet}"))
+                                RichText::new(format!("Đang trả lời {author_name}: {snippet}"))
                                     .size(12.0)
                                     .color(Color32::from_rgb(160, 185, 255)),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("✕ Huỷ (Esc)").clicked() {
+                                if icon_button(
+                                    ui,
+                                    DiscordIcon::Close,
+                                    Vec2::splat(22.0),
+                                    11.0,
+                                    TEXT_MUTED,
+                                    BG_HOVER,
+                                    None,
+                                    "Huỷ trả lời (Esc)",
+                                )
+                                .clicked()
+                                {
                                     self.composer_mode = ComposerMode::Normal;
                                 }
                             });
@@ -166,15 +255,29 @@ impl DiscordLiteApp {
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                            paint_icon(ui.painter(), ir, DiscordIcon::Edit, TEXT_WARNING, 1.4);
                             ui.label(
-                                RichText::new("✏ Đang chỉnh sửa tin nhắn")
+                                RichText::new("Đang chỉnh sửa tin nhắn")
                                     .size(12.0)
                                     .color(TEXT_WARNING),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("✕ Huỷ (Esc)").clicked() {
+                                if icon_button(
+                                    ui,
+                                    DiscordIcon::Close,
+                                    Vec2::splat(22.0),
+                                    11.0,
+                                    TEXT_MUTED,
+                                    BG_HOVER,
+                                    None,
+                                    "Huỷ chỉnh sửa (Esc)",
+                                )
+                                .clicked()
+                                {
                                     self.composer_mode = ComposerMode::Normal;
                                     self.draft_message.clear();
+                                    self.draft_revision = self.draft_revision.wrapping_add(1);
                                 }
                             });
                         });
@@ -235,6 +338,7 @@ impl DiscordLiteApp {
                                 .clicked()
                             {
                                 self.draft_message.push_str(emo);
+                                self.draft_revision = self.draft_revision.wrapping_add(1);
                             }
                         }
                     });
@@ -242,22 +346,10 @@ impl DiscordLiteApp {
             ui.add_space(4.0);
         }
 
-        // Track Vietnamese IME composition state so Enter committing an IME syllable never sends prematurely.
-        ctx.input(|i| {
-            for ev in &i.events {
-                if let Event::Ime(ime_ev) = ev {
-                    match ime_ev {
-                        egui::ImeEvent::Preedit { text, .. } => {
-                            self.ime_composing = !text.is_empty();
-                        }
-                        egui::ImeEvent::Commit(_) => {
-                            self.ime_composing = false;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        });
+        // Track Vietnamese IME composition state BEFORE Enter/autocomplete checks so a same-frame
+        // `ImeEvent::Commit` paired with `Key::Enter` never confirms or submits prematurely.
+        let ime_committed_this_frame =
+            ctx.input(|i| track_ime_in_events(&i.events, &mut self.ime_composing));
 
         let composer_id = ui.make_persistent_id(("composer_input", self.selected_channel_id.as_deref()));
         let focused = ui.memory(|m| m.has_focus(composer_id));
@@ -307,28 +399,9 @@ impl DiscordLiteApp {
                 };
             }
             let ac_confirm = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
-                || ctx.input_mut(|i| {
-                    let mut hit = false;
-                    i.events.retain(|ev| {
-                        if let Event::Key {
-                            key: Key::Enter,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } = ev
-                            && !modifiers.shift
-                            && !modifiers.ctrl
-                            && !modifiers.alt
-                            && !modifiers.command
-                        {
-                            hit = true;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    hit
-                });
+                || (!self.ime_composing
+                    && !ime_committed_this_frame
+                    && consume_plain_enter(ctx));
             if ac_confirm {
                 picked_ac = Some((
                     start_byte,
@@ -394,6 +467,7 @@ impl DiscordLiteApp {
             && end_b <= self.draft_message.len()
         {
             self.draft_message.replace_range(start_b..end_b, &insert_txt);
+            self.draft_revision = self.draft_revision.wrapping_add(1);
             let new_char = self.draft_message[..start_b + insert_txt.len()]
                 .chars()
                 .count();
@@ -421,28 +495,8 @@ impl DiscordLiteApp {
         let enter_send = has_channel
             && focused
             && !self.ime_composing
-            && ctx.input_mut(|i| {
-                let mut hit = false;
-                i.events.retain(|ev| {
-                    if let Event::Key {
-                        key: Key::Enter,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = ev
-                        && !modifiers.shift
-                        && !modifiers.ctrl
-                        && !modifiers.alt
-                        && !modifiers.command
-                    {
-                        hit = true;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                hit
-            });
+            && !ime_committed_this_frame
+            && consume_plain_enter(ctx);
 
         let char_count = self.draft_message.chars().count();
         let over_limit = char_count > MAX_MESSAGE_LEN;
@@ -466,23 +520,39 @@ impl DiscordLiteApp {
         egui::Frame::NONE
             .fill(BG_SURFACE)
             .corner_radius(pill_rounding)
-            .inner_margin(egui::Margin::symmetric(10, 6))
+            .inner_margin(egui::Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let picking = self.file_picker_rx.is_some();
                     let is_edit = matches!(self.composer_mode, ComposerMode::Edit { .. });
-                    if ui
-                        .add_enabled(
-                            has_channel && !picking && !is_edit,
-                            egui::Button::new(
-                                RichText::new("+").size(17.0).strong().color(TEXT_PRIMARY),
+                    let (plus_rect, plus_resp) =
+                        ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+                    let plus_enabled = has_channel && !picking && !is_edit;
+                    ui.painter().circle_filled(
+                        plus_rect.center(),
+                        12.0,
+                        if plus_enabled && plus_resp.hovered() {
+                            TEXT_PRIMARY
+                        } else if plus_enabled {
+                            TEXT_MUTED
+                        } else {
+                            TEXT_MUTED_DIM
+                        },
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        eframe::egui::Rect::from_center_size(plus_rect.center(), Vec2::splat(13.0)),
+                        DiscordIcon::Plus,
+                        BG_SURFACE,
+                        1.8,
+                    );
+                    if plus_enabled
+                        && plus_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(
+                                "Đính kèm tệp (tối đa 10 tệp, 10 MB/tệp) — hoặc kéo thả vào cửa sổ",
                             )
-                            .fill(BG_SIDEBAR)
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::new(28.0, 28.0)),
-                        )
-                        .on_hover_text("Đính kèm tệp (tối đa 10 tệp, 10 MB/tệp) — hoặc kéo thả vào cửa sổ")
-                        .clicked()
+                            .clicked()
                         && let Some(cid) = self.selected_channel_id.clone()
                     {
                         let (tx, rx) = mpsc::channel();
@@ -495,7 +565,7 @@ impl DiscordLiteApp {
                         self.file_picker_rx = Some((cid, rx));
                     }
 
-                    let edit_width = (ui.available_width() - 122.0).max(60.0);
+                    let edit_width = (ui.available_width() - 108.0).max(60.0);
                     egui::ScrollArea::vertical()
                         .id_salt("composer_scroll")
                         .max_height(88.0)
@@ -511,17 +581,19 @@ impl DiscordLiteApp {
                                 .desired_rows(1)
                                 .lock_focus(ac_active)
                                 .return_key(Some(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)))
-                                .hint_text(hint)
+                                .hint_text(RichText::new(hint).color(TEXT_MUTED_DIM))
                                 .desired_width(edit_width);
 
                             let output = ui.add_enabled_ui(has_channel, |ui| edit.show(ui)).inner;
-                            if output.response.changed()
-                                && has_channel
-                                && !is_edit
-                                && !self.draft_message.trim().is_empty()
-                                && let Some(cid) = self.selected_channel_id.clone()
-                            {
-                                self.worker.send(NetCommand::SendTyping { channel_id: cid });
+                            if output.response.changed() {
+                                self.draft_revision = self.draft_revision.wrapping_add(1);
+                                if has_channel
+                                    && !is_edit
+                                    && !self.draft_message.trim().is_empty()
+                                    && let Some(cid) = self.selected_channel_id.clone()
+                                {
+                                    self.worker.send(NetCommand::SendTyping { channel_id: cid });
+                                }
                             }
                         });
 
@@ -534,27 +606,34 @@ impl DiscordLiteApp {
                         );
                     }
 
-                    if ui
-                        .add_enabled(
-                            has_channel,
-                            egui::Button::new(RichText::new("😊").size(16.0)).frame(false),
+                    if has_channel
+                        && icon_button(
+                            ui,
+                            DiscordIcon::Smile,
+                            Vec2::splat(30.0),
+                            17.0,
+                            if self.show_emoji_picker { TEXT_PRIMARY } else { TEXT_MUTED },
+                            BG_HOVER,
+                            None,
+                            "Chèn Emoji",
                         )
-                        .on_hover_text("Chèn Emoji")
                         .clicked()
                     {
                         self.show_emoji_picker = !self.show_emoji_picker;
                     }
 
-                    let send_lbl = if is_edit { "Lưu" } else { "Gửi" };
-                    let send_clicked = ui
-                        .add_enabled(
-                            can_send,
-                            egui::Button::new(RichText::new(send_lbl).size(12.5).color(Color32::WHITE))
-                                .fill(if can_send { BLURPLE } else { BG_SIDEBAR })
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(48.0, 28.0)),
-                        )
-                        .clicked();
+                    let send_tip = if is_edit { "Lưu chỉnh sửa" } else { "Gửi tin nhắn (Enter)" };
+                    let send_clicked = icon_button(
+                        ui,
+                        if is_edit { DiscordIcon::Check } else { DiscordIcon::Send },
+                        Vec2::splat(30.0),
+                        16.0,
+                        if can_send { Color32::WHITE } else { TEXT_MUTED_DIM },
+                        if can_send { BLURPLE } else { BG_SURFACE },
+                        can_send.then_some(BLURPLE),
+                        send_tip,
+                    )
+                    .clicked();
 
                     if (send_clicked || enter_send) && can_send {
                         self.submit_composer();
@@ -659,6 +738,7 @@ impl DiscordLiteApp {
                 message_id: last_mine.id.clone(),
             };
             self.draft_message = last_mine.content.clone();
+            self.draft_revision = self.draft_revision.wrapping_add(1);
             self.staged_attachments.clear();
         }
     }

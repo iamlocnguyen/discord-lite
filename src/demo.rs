@@ -1,8 +1,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
+
+use crate::audio::{AudioControls, MicTestSession};
 
 use crate::models::{
     AttachmentInfo, ChannelReadState, ChannelSummary, ChatMessage, EmbedSummary, EmojiKey,
@@ -37,9 +41,12 @@ const fn demo_snowflake(unix_ms: u64, seq: u64) -> u64 {
 /// testing of Reply, Edit, Delete, Reactions, Upload, Pagination, and S1-S11 error paths.
 pub async fn run_demo_worker(
     mut cmd_rx: tokio_mpsc::Receiver<NetCommand>,
-    emit: impl Fn(NetEvent) + Send + Sync + 'static,
+    emit: impl Fn(NetEvent) + Clone + Send + Sync + 'static,
 ) {
     let mut store = DemoStore::new();
+    let audio_controls = Arc::new(AudioControls::new());
+    let mut mic_test: Option<MicTestSession> = None;
+    let mut mic_stop: Option<watch::Sender<bool>> = None;
     store.emit_initial_snapshot(&emit);
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -66,21 +73,32 @@ pub async fn run_demo_worker(
                 });
             }
             NetCommand::SendMessage {
+                op_id,
                 channel_id,
                 content,
                 reply_to_message_id,
                 attachment_paths,
             } => {
-                if let Err(err) = store.send(
+                if content.contains("__send_err__") {
+                    emit(NetEvent::SendMessageFailed {
+                        op_id,
+                        channel_id,
+                        error: "Mô phỏng lỗi gửi tin (Demo __send_err__).".to_string(),
+                    });
+                } else if let Err(err) = store.send(
                     &channel_id,
                     &content,
                     reply_to_message_id.as_deref(),
                     &attachment_paths,
                     &emit,
                 ) {
-                    emit(NetEvent::Error(err));
+                    emit(NetEvent::SendMessageFailed {
+                        op_id,
+                        channel_id,
+                        error: err,
+                    });
                 } else {
-                    emit(NetEvent::MessageSent { channel_id });
+                    emit(NetEvent::MessageSent { op_id, channel_id });
                 }
             }
             NetCommand::EditMessage {
@@ -129,6 +147,12 @@ pub async fn run_demo_worker(
                 channel_id,
                 channel_name,
             } => {
+                // Stop any active Demo mic test before opening voice in case a user switches to call while testing.
+                if let Some(tx) = mic_stop.take() {
+                    let _ = tx.send(true);
+                }
+                drop(mic_test.take());
+                emit(NetEvent::MicTestLevel(0.0));
                 emit(NetEvent::VoiceStatus {
                     channel_name,
                     status: "Đã kết nối thoại (Demo)".to_string(),
@@ -386,6 +410,50 @@ pub async fn run_demo_worker(
                     is_group_dm: false,
                 }));
             }
+            NetCommand::SetAudioTuning {
+                output_gain,
+                mic_gain,
+                noise_gate,
+            } => {
+                audio_controls.set_tuning(output_gain, mic_gain, noise_gate);
+            }
+            NetCommand::StartMicTest { input_device } => {
+                if let Some(tx) = mic_stop.take() {
+                    let _ = tx.send(true);
+                }
+                drop(mic_test.take());
+                match MicTestSession::start(input_device.as_deref(), Arc::clone(&audio_controls)) {
+                    Ok(s) => {
+                        mic_test = Some(s);
+                        let (stx, mut srx) = watch::channel(false);
+                        mic_stop = Some(stx);
+                        let ctrls = Arc::clone(&audio_controls);
+                        let emit_c = emit.clone();
+                        tokio::spawn(async move {
+                            let mut tick = tokio::time::interval(Duration::from_millis(60));
+                            loop {
+                                tokio::select! {
+                                    _ = srx.changed() => {
+                                        if *srx.borrow() { return; }
+                                    }
+                                    _ = tick.tick() => {
+                                        emit_c(NetEvent::MicTestLevel(ctrls.latest_mic_rms()));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => emit(NetEvent::Error(format!("Micro Demo: {e}"))),
+                }
+            }
+            NetCommand::StopMicTest => {
+                if let Some(tx) = mic_stop.take() {
+                    let _ = tx.send(true);
+                }
+                drop(mic_test.take());
+                emit(NetEvent::MicTestLevel(0.0));
+            }
+            NetCommand::DeclineDmCall { .. } => {}
             NetCommand::LoadChannels { .. }
             | NetCommand::LoginPassword { .. }
             | NetCommand::SubmitMfa { .. }
@@ -396,6 +464,7 @@ pub async fn run_demo_worker(
             | NetCommand::StopScreenShare => {}
         }
     }
+    drop(mic_test);
 }
 
 struct DemoStore {

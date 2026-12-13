@@ -3,8 +3,9 @@ use eframe::egui::{self, Color32, CornerRadius, Key, Modifiers, RichText, Vec2};
 use crate::models::{NetCommand, PresenceStatus, RelationshipAction, RelationshipType};
 
 use super::theme::{
-    BG_ACTIVE, BG_DOCK, BG_RAIL, BG_SIDEBAR, BG_SURFACE, BLURPLE, TEXT_BODY, TEXT_ERROR,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS, draw_avatar_circle, rgb_u32_to_color32, status_color,
+    BG_ACTIVE, BG_CALL_STAGE, BG_CHAT, BG_DOCK, BG_HOVER, BG_RAIL, BG_SIDEBAR, BG_SURFACE,
+    BLURPLE, DiscordIcon, TEXT_BODY, TEXT_ERROR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS,
+    draw_avatar_circle, draw_presence_badge, icon_button, rgb_u32_to_color32, status_color,
 };
 use super::{ActiveView, DiscordLiteApp, QrState, QuickSwitchItem, save_local_settings};
 
@@ -177,11 +178,8 @@ impl DiscordLiteApp {
             }
             self.dm_home_active = false;
             if item.is_voice {
-                self.worker.send(NetCommand::JoinVoice {
-                    guild_id: item.guild_id.clone(),
-                    channel_id: item.channel_id.clone(),
-                    channel_name: item.label.trim_start_matches("🔊 ").to_string(),
-                });
+                let cname = item.label.trim_start_matches("🔊 ").to_string();
+                self.join_voice_channel(item.guild_id.clone(), item.channel_id.clone(), cname);
             } else {
                 self.select_channel(item.channel_id.clone(), item.label.clone());
             }
@@ -191,26 +189,165 @@ impl DiscordLiteApp {
 
     fn render_settings_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.settings_open;
+        let mut close_clicked = false;
         let mut trigger_logout = false;
         let mut new_status: Option<PresenceStatus> = None;
         let mut send_custom_status = false;
         let mut audio_changed = false;
+        let mut tuning_changed = false;
+        let mut toggle_mic_test = false;
         let mut save_prefs = false;
 
         egui::Window::new("Cài đặt người dùng")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .title_bar(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(BG_SIDEBAR)
+                    .fill(BG_CHAT)
                     .stroke(egui::Stroke::new(1.0, BG_RAIL))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(16)),
+                    .inner_margin(egui::Margin::ZERO),
             )
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(460.0, 500.0))
+            .fixed_size(Vec2::new(660.0, 500.0))
             .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    // Left Discord Settings Sidebar (#2B2D31)
+                    egui::Frame::NONE
+                        .fill(BG_SIDEBAR)
+                        .corner_radius(CornerRadius {
+                            nw: 8,
+                            sw: 8,
+                            ne: 0,
+                            se: 0,
+                        })
+                        .inner_margin(egui::Margin::symmetric(10, 16))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(156.0);
+                                ui.set_height(500.0 - 32.0);
+                                ui.label(
+                                    RichText::new("CÀI ĐẶT NGƯỜI DÙNG")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                for (idx, lbl) in [
+                                    (0usize, "Tài khoản của tôi"),
+                                    (1usize, "Giọng nói & Âm thanh"),
+                                    (2usize, "Giao diện"),
+                                ] {
+                                    let active = self.settings_tab == idx;
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(156.0, 32.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if active {
+                                        ui.painter().rect_filled(r, CornerRadius::same(4), BG_ACTIVE);
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(r, CornerRadius::same(4), BG_HOVER);
+                                    }
+                                    ui.painter().text(
+                                        egui::pos2(r.left() + 10.0, r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        lbl,
+                                        egui::FontId::proportional(13.5),
+                                        if active { TEXT_PRIMARY } else { TEXT_BODY },
+                                    );
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.settings_tab = idx;
+                                    }
+                                    ui.add_space(2.0);
+                                }
+
+                                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Đăng xuất")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(TEXT_ERROR),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(242, 63, 66, 26))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(156.0, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_logout = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                });
+                            });
+                        });
+
+                    // Right Settings Content Area (#313338)
+                    egui::Frame::NONE
+                        .fill(BG_CHAT)
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: 8,
+                            se: 8,
+                        })
+                        .inner_margin(egui::Margin::same(20))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(660.0 - 176.0 - 40.0);
+                                ui.set_height(500.0 - 40.0);
+                                ui.horizontal(|ui| {
+                                let title = match self.settings_tab {
+                                    0 => "Tài khoản của tôi",
+                                    1 => "Cài đặt Giọng nói & Âm thanh",
+                                    _ => "Giao diện hiển thị",
+                                };
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(17.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            DiscordIcon::Close,
+                                            Vec2::splat(30.0),
+                                            14.0,
+                                            TEXT_MUTED,
+                                            BG_HOVER,
+                                            None,
+                                            "Đóng (Esc)",
+                                        )
+                                        .clicked()
+                                        {
+                                            close_clicked = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(10.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_modal_scroll")
+                                .show(ui, |ui| {
+                                    if self.settings_tab == 0 {
                 // Account card
                 egui::Frame::NONE
                     .fill(BG_DOCK)
@@ -261,20 +398,40 @@ impl DiscordLiteApp {
                     ] {
                         let active = self.user_settings.preferred_status == st;
                         let lbl = match st {
-                            PresenceStatus::Online => "● Trực tuyến",
-                            PresenceStatus::Idle => "● Tạm vắng",
-                            PresenceStatus::Dnd => "● Không làm phiền",
-                            PresenceStatus::Offline => "● Ẩn (Invisible)",
+                            PresenceStatus::Online => "Trực tuyến",
+                            PresenceStatus::Idle => "Tạm vắng",
+                            PresenceStatus::Dnd => "Không làm phiền",
+                            PresenceStatus::Offline => "Ẩn (Invisible)",
                             PresenceStatus::Unknown => "",
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lbl)
-                                        .color(if active { Color32::WHITE } else { status_color(st) }),
-                                )
-                                .fill(if active { BLURPLE } else { BG_SURFACE }),
-                            )
+                        let (sr, sresp) = ui.allocate_exact_size(
+                            Vec2::new(146.0, 32.0),
+                            egui::Sense::click(),
+                        );
+                        let fill = if active {
+                            BLURPLE
+                        } else if sresp.hovered() {
+                            BG_HOVER
+                        } else {
+                            BG_SIDEBAR
+                        };
+                        ui.painter().rect_filled(sr, CornerRadius::same(4), fill);
+                        draw_presence_badge(
+                            ui.painter(),
+                            egui::pos2(sr.left() + 16.0, sr.center().y),
+                            5.0,
+                            st,
+                            fill,
+                        );
+                        ui.painter().text(
+                            egui::pos2(sr.left() + 28.0, sr.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            lbl,
+                            egui::FontId::proportional(12.5),
+                            if active { Color32::WHITE } else { TEXT_BODY },
+                        );
+                        if sresp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
                             new_status = Some(st);
@@ -308,7 +465,7 @@ impl DiscordLiteApp {
                     }
                 });
 
-                ui.add_space(12.0);
+                                    } else if self.settings_tab == 1 {
                 ui.label(
                     RichText::new("THIẾT BỊ ÂM THANH (WASAPI)")
                         .size(11.0)
@@ -388,63 +545,163 @@ impl DiscordLiteApp {
                         });
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Âm lượng Loa:").size(12.0).color(TEXT_BODY));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.user_settings.output_gain, 0.0..=2.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        tuning_changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Âm lượng Mic:").size(12.0).color(TEXT_BODY));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.user_settings.mic_gain, 0.0..=2.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        tuning_changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Lọc ồn (Gate):").size(12.0).color(TEXT_BODY));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.user_settings.noise_gate, 0.0..=0.2)
+                                .custom_formatter(|v, _| format!("{:.0}%", (v / 0.2) * 100.0)),
+                        )
+                        .on_hover_text("Ngưỡng âm lượng tối thiểu để mở micro; kéo về 0% nếu muốn thu liên tục.")
+                        .changed()
+                    {
+                        tuning_changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let test_lbl = if self.mic_testing {
+                        "Dừng thử Mic"
+                    } else {
+                        "Kiểm tra Mic"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(test_lbl).size(12.0).color(Color32::WHITE))
+                                .fill(if self.mic_testing { TEXT_ERROR } else { BLURPLE })
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        toggle_mic_test = true;
+                    }
+                    ui.add_space(8.0);
+
+                    let bar_w = (ui.available_width() - 4.0).max(120.0);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::same(4), BG_DOCK);
+                    // Scale 0.0..=0.25 RMS smoothly onto the meter so spoken speech (~0.05..0.2)
+                    // fills visibly and aligns 1:1 with the 0.0..=0.20 noise gate marker.
+                    let level_norm = (self.mic_test_level / 0.25).clamp(0.0, 1.0);
+                    if self.mic_testing && level_norm > 0.005 {
+                        let fill_rect = egui::Rect::from_min_max(
+                            bar_rect.min,
+                            egui::pos2(
+                                bar_rect.min.x + bar_rect.width() * level_norm,
+                                bar_rect.max.y,
+                            ),
+                        );
+                        let fill_color = if self.mic_test_level >= self.user_settings.noise_gate {
+                            TEXT_SUCCESS
+                        } else {
+                            TEXT_MUTED
+                        };
+                        ui.painter()
+                            .rect_filled(fill_rect, CornerRadius::same(4), fill_color);
+                    }
+                    let gate_norm = (self.user_settings.noise_gate / 0.25).clamp(0.0, 1.0);
+                    let gate_x = bar_rect.min.x + bar_rect.width() * gate_norm;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(gate_x, bar_rect.top() + 1.0),
+                            egui::pos2(gate_x, bar_rect.bottom() - 1.0),
+                        ],
+                        egui::Stroke::new(2.0, Color32::from_rgb(240, 178, 50)),
+                    );
+                });
+
+                                    } else {
                 ui.label(
-                    RichText::new("GIAO DIỆN HIỂN THỊ TIN NHẮN")
+                    RichText::new("MẬT ĐỘ HIỂN THỊ TIN NHẮN")
                         .size(11.0)
                         .strong()
                         .color(TEXT_MUTED),
                 );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.user_settings.cozy_mode,
-                            "Thoải mái (Cozy — giống Discord Web)",
-                        )
-                        .clicked()
-                    {
-                        self.user_settings.cozy_mode = true;
+                ui.add_space(8.0);
+                for (is_cozy, title, desc) in [
+                    (
+                        true,
+                        "Thoải mái (Cozy — mặc định Discord)",
+                        "Gom tin nhắn liền kề với avatar tròn 40px bên trái.",
+                    ),
+                    (
+                        false,
+                        "Gọn (Compact)",
+                        "Hiển thị nhiều tin nhắn hơn trên một màn hình theo dòng.",
+                    ),
+                ] {
+                    let selected = self.user_settings.cozy_mode == is_cozy;
+                    let resp = egui::Frame::NONE
+                        .fill(if selected { BG_ACTIVE } else { BG_SIDEBAR })
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if selected { BLURPLE } else { BG_RAIL },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(title)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(RichText::new(desc).size(12.0).color(TEXT_MUTED));
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.user_settings.cozy_mode = is_cozy;
                         save_prefs = true;
                     }
-                    if ui
-                        .selectable_label(
-                            !self.user_settings.cozy_mode,
-                            "Gọn (Compact)",
-                        )
-                        .clicked()
-                    {
-                        self.user_settings.cozy_mode = false;
-                        save_prefs = true;
-                    }
-                });
-
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Discord Lite — 100% Pure Rust")
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Đăng xuất").color(Color32::WHITE).strong(),
-                                )
-                                .fill(TEXT_ERROR)
-                                .min_size(Vec2::new(96.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            trigger_logout = true;
-                        }
-                    });
+                    ui.add_space(8.0);
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Discord Lite — 100% Pure Rust (0 WebView2)")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                                    }
+                                });
+                            });
+                        });
                 });
             });
 
+        if close_clicked {
+            open = false;
+        }
         self.settings_open = open;
 
         if let Some(st) = new_status {
@@ -463,7 +720,37 @@ impl DiscordLiteApp {
                 input_device: self.user_settings.input_device.clone(),
                 output_device: self.user_settings.output_device.clone(),
             });
+            if self.mic_testing {
+                self.worker.send(NetCommand::StartMicTest {
+                    input_device: self.user_settings.input_device.clone(),
+                });
+            }
             save_prefs = true;
+        }
+        if tuning_changed {
+            self.worker.send(NetCommand::SetAudioTuning {
+                output_gain: self.user_settings.output_gain,
+                mic_gain: self.user_settings.mic_gain,
+                noise_gate: self.user_settings.noise_gate,
+            });
+            save_prefs = true;
+        }
+        if toggle_mic_test {
+            self.mic_testing = !self.mic_testing;
+            if self.mic_testing {
+                self.worker.send(NetCommand::StartMicTest {
+                    input_device: self.user_settings.input_device.clone(),
+                });
+            } else {
+                self.mic_test_level = 0.0;
+                self.worker.send(NetCommand::StopMicTest);
+            }
+        }
+        if (!open || trigger_logout || self.settings_tab != 1) && self.mic_testing {
+            // Releases the WASAPI test stream automatically when leaving Settings.
+            self.mic_testing = false;
+            self.mic_test_level = 0.0;
+            self.worker.send(NetCommand::StopMicTest);
         }
         if save_prefs {
             save_local_settings(&self.user_settings);
@@ -503,6 +790,7 @@ impl DiscordLiteApp {
             return;
         };
         let mut open = true;
+        let mut close_clicked = false;
         let mut open_dm = false;
         let mut rel_action: Option<RelationshipAction> = None;
         let is_self = profile.user_id == self.self_user_id;
@@ -511,42 +799,82 @@ impl DiscordLiteApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .title_bar(false)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SIDEBAR)
                     .stroke(egui::Stroke::new(1.0, BG_RAIL))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(16)),
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::ZERO),
             )
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(360.0, 310.0))
+            .fixed_size(Vec2::new(340.0, 340.0))
             .show(ctx, |ui| {
+                let (banner_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(340.0, 62.0), egui::Sense::hover());
+                let (ar, ag, ab) = crate::models::avatar_color_rgb(&profile.user_id);
+                ui.painter().rect_filled(
+                    banner_rect,
+                    CornerRadius {
+                        nw: 8,
+                        ne: 8,
+                        sw: 0,
+                        se: 0,
+                    },
+                    Color32::from_rgb(ar / 2 + 24, ag / 2 + 24, ab / 2 + 28),
+                );
+                let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(
+                    egui::Rect::from_min_size(
+                        egui::pos2(banner_rect.right() - 34.0, banner_rect.top() + 8.0),
+                        Vec2::splat(26.0),
+                    ),
+                ));
+                if icon_button(
+                    &mut close_ui,
+                    DiscordIcon::Close,
+                    Vec2::splat(26.0),
+                    12.0,
+                    TEXT_PRIMARY,
+                    Color32::from_black_alpha(110),
+                    Some(Color32::from_black_alpha(80)),
+                    "Đóng",
+                )
+                .clicked()
+                {
+                    close_clicked = true;
+                }
+
                 egui::Frame::NONE
-                    .fill(BG_DOCK)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             draw_avatar_circle(
                                 ui,
                                 &profile.user_id,
                                 &profile.username,
-                                52.0,
+                                56.0,
                                 Some(profile.status),
-                                BG_DOCK,
+                                BG_SIDEBAR,
                                 egui::Sense::hover(),
                             );
                             ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new(&profile.username)
-                                        .size(16.5)
+                                        .size(17.0)
                                         .strong()
                                         .color(TEXT_PRIMARY),
                                 );
                                 ui.label(
                                     RichText::new(profile.status.label())
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(status_color(profile.status)),
                                 );
                                 if let Some(ref cs) = profile.custom_status {
@@ -554,119 +882,167 @@ impl DiscordLiteApp {
                                 }
                             });
                         });
-                    });
 
-                if let Some(ref bio) = profile.bio {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("GIỚI THIỆU")
-                            .size(10.5)
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.label(RichText::new(bio).size(12.5).color(TEXT_BODY));
-                }
-
-                if !profile.roles.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("VAI TRÒ")
-                            .size(10.5)
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for r in &profile.roles {
-                            let dot_col = if r.color != 0 {
-                                rgb_u32_to_color32(r.color)
-                            } else {
-                                TEXT_MUTED
-                            };
-                            egui::Frame::NONE
-                                .fill(BG_DOCK)
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("●").size(10.0).color(dot_col));
-                                        ui.label(RichText::new(&r.name).size(11.5).color(TEXT_BODY));
+                        ui.add_space(10.0);
+                        egui::Frame::NONE
+                            .fill(BG_CALL_STAGE)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if let Some(ref bio) = profile.bio {
+                                    ui.label(
+                                        RichText::new("GIỚI THIỆU")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.label(RichText::new(bio).size(12.5).color(TEXT_BODY));
+                                    ui.add_space(8.0);
+                                }
+                                if !profile.roles.is_empty() {
+                                    ui.label(
+                                        RichText::new("VAI TRÒ")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for r in &profile.roles {
+                                            let dot_col = if r.color != 0 {
+                                                rgb_u32_to_color32(r.color)
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            egui::Frame::NONE
+                                                .fill(BG_SIDEBAR)
+                                                .stroke(egui::Stroke::new(1.0, BG_RAIL))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let (dr, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(10.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter()
+                                                            .circle_filled(dr.center(), 4.0, dot_col);
+                                                        ui.label(
+                                                            RichText::new(&r.name)
+                                                                .size(11.5)
+                                                                .color(TEXT_BODY),
+                                                        );
+                                                    });
+                                                });
+                                        }
                                     });
-                                });
-                        }
-                    });
-                }
+                                }
+                                if profile.bio.is_none() && profile.roles.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("User ID: {}", profile.user_id))
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if !is_self {
-                        if profile.relationship != Some(RelationshipType::Blocked)
-                            && ui
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !is_self {
+                                if profile.relationship != Some(RelationshipType::Blocked)
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Nhắn tin").color(Color32::WHITE),
+                                            )
+                                            .fill(BLURPLE)
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                {
+                                    open_dm = true;
+                                }
+                                match profile.relationship {
+                                    None => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Kết bạn").color(Color32::WHITE),
+                                                )
+                                                .fill(TEXT_SUCCESS)
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .clicked()
+                                        {
+                                            rel_action = Some(RelationshipAction::Accept);
+                                        }
+                                    }
+                                    Some(RelationshipType::IncomingRequest) => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Chấp nhận").color(Color32::WHITE),
+                                                )
+                                                .fill(TEXT_SUCCESS)
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .clicked()
+                                        {
+                                            rel_action = Some(RelationshipAction::Accept);
+                                        }
+                                    }
+                                    Some(
+                                        RelationshipType::OutgoingRequest | RelationshipType::Friend,
+                                    ) => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Xoá bạn")
+                                                    .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .clicked()
+                                        {
+                                            rel_action = Some(RelationshipAction::RemoveOrDecline);
+                                        }
+                                    }
+                                    Some(RelationshipType::Blocked) => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Bỏ chặn")
+                                                    .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .clicked()
+                                        {
+                                            rel_action = Some(RelationshipAction::RemoveOrDecline);
+                                        }
+                                    }
+                                }
+                                if profile.relationship != Some(RelationshipType::Blocked)
+                                    && ui
+                                        .add(
+                                            egui::Button::new(RichText::new("Chặn").color(TEXT_ERROR))
+                                                .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                {
+                                    rel_action = Some(RelationshipAction::Block);
+                                }
+                            }
+                            if ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new("💬 Nhắn tin").color(Color32::WHITE),
-                                    )
-                                    .fill(BLURPLE),
+                                    egui::Button::new("Sao chép ID")
+                                        .corner_radius(CornerRadius::same(4)),
                                 )
                                 .clicked()
-                        {
-                            open_dm = true;
-                        }
-                        match profile.relationship {
-                            None => {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("➕ Kết bạn").color(Color32::WHITE),
-                                        )
-                                        .fill(TEXT_SUCCESS),
-                                    )
-                                    .clicked()
-                                {
-                                    rel_action = Some(RelationshipAction::Accept);
-                                }
+                            {
+                                ctx.copy_text(profile.user_id.clone());
                             }
-                            Some(RelationshipType::IncomingRequest) => {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("✓ Chấp nhận").color(Color32::WHITE),
-                                        )
-                                        .fill(TEXT_SUCCESS),
-                                    )
-                                    .clicked()
-                                {
-                                    rel_action = Some(RelationshipAction::Accept);
-                                }
-                            }
-                            Some(RelationshipType::OutgoingRequest | RelationshipType::Friend) => {
-                                if ui.button("✕ Xoá bạn").clicked() {
-                                    rel_action = Some(RelationshipAction::RemoveOrDecline);
-                                }
-                            }
-                            Some(RelationshipType::Blocked) => {
-                                if ui.button("🔓 Bỏ chặn").clicked() {
-                                    rel_action = Some(RelationshipAction::RemoveOrDecline);
-                                }
-                            }
-                        }
-                        if profile.relationship != Some(RelationshipType::Blocked)
-                            && ui
-                                .add(egui::Button::new(RichText::new("🚫 Chặn").color(TEXT_ERROR)))
-                                .clicked()
-                        {
-                            rel_action = Some(RelationshipAction::Block);
-                        }
-                    }
-                    if ui.button("📋 ID").clicked() {
-                        ctx.copy_text(profile.user_id.clone());
-                    }
-                });
+                        });
+                    });
             });
 
-        if !open {
+        if !open || close_clicked {
             self.profile_popover = None;
         }
         if open_dm {

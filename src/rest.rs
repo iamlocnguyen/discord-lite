@@ -1300,6 +1300,43 @@ impl DiscordRest {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
     }
+
+    /// Triggers an incoming call ring notification for recipients in a DM / Group DM channel.
+    ///
+    /// Best-effort helper: validates `channel_id` snowflake and returns an error string only on
+    /// network/HTTP failure so callers can log without aborting the `Op 4` voice join.
+    pub async fn ring_dm_call(&self, channel_id: &str) -> Result<(), String> {
+        if !is_valid_snowflake(channel_id) {
+            return Err("DM Channel ID không hợp lệ.".to_string());
+        }
+        let url = format!("{API_BASE}/channels/{channel_id}/call/ring");
+        let resp = self
+            .client
+            .post(url)
+            .json(&serde_json::json!({ "recipients": null }))
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi mạng khi đổ chuông DM: {e}"))?;
+        check_response(resp).await?;
+        Ok(())
+    }
+
+    /// Stops/declines an incoming DM or Group DM call ring (`POST /channels/{id}/call/stop-ringing`).
+    pub async fn stop_ringing_dm_call(&self, channel_id: &str) -> Result<(), String> {
+        if !is_valid_snowflake(channel_id) {
+            return Err("DM Channel ID không hợp lệ.".to_string());
+        }
+        let url = format!("{API_BASE}/channels/{channel_id}/call/stop-ringing");
+        let resp = self
+            .client
+            .post(url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi mạng khi từ chối cuộc gọi DM: {e}"))?;
+        check_response(resp).await?;
+        Ok(())
+    }
 }
 
 /// Picks display name preferring `global_name` over `username`.

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
+use crate::audio::{AudioControls, MicTestSession};
 use crate::demo;
 use crate::dpapi;
 use crate::gateway;
@@ -88,6 +89,7 @@ impl WorkerHandle {
 #[derive(Default)]
 struct PendingVoice {
     self_user_id: String,
+    voice_seq: u64,
     guild_id: Option<String>,
     channel_id: String,
     channel_name: String,
@@ -120,10 +122,14 @@ async fn worker_loop(
     let voice_shutdown: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
     let stream_shutdown: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
     let pending_voice: Arc<Mutex<PendingVoice>> = Arc::new(Mutex::new(PendingVoice::default()));
+    let active_voice_seq = Arc::new(AtomicU64::new(0));
     let voice_muted = Arc::new(AtomicBool::new(false));
     let voice_deafened = Arc::new(AtomicBool::new(false));
     let (audio_devices_tx, audio_devices_rx) =
         watch::channel::<(Option<String>, Option<String>)>((None, None));
+    let audio_controls = Arc::new(AudioControls::new());
+    let mut mic_test_session: Option<MicTestSession> = None;
+    let mut mic_meter_stop: Option<watch::Sender<bool>> = None;
     let mut preferred_status = PresenceStatus::Online;
     let mut preferred_custom_status = String::new();
     let mut last_presence_sent: Option<Instant> = None;
@@ -186,10 +192,12 @@ async fn worker_loop(
                 let tx_for_qr = internal_tx.clone();
                 let pv_ready = Arc::clone(&pending_voice);
                 let pv_signal = Arc::clone(&pending_voice);
+                let seq_signal = Arc::clone(&active_voice_seq);
                 let vs_signal = Arc::clone(&voice_shutdown);
                 let ss_signal = Arc::clone(&stream_shutdown);
                 let muted_signal = Arc::clone(&voice_muted);
                 let deaf_signal = Arc::clone(&voice_deafened);
+                let controls_signal = Arc::clone(&audio_controls);
                 let dev_rx_signal = audio_devices_rx.clone();
                 let init_status = preferred_status;
                 let init_custom = preferred_custom_status.clone();
@@ -224,10 +232,12 @@ async fn worker_loop(
                             handle_voice_signal(
                                 sig,
                                 &pv_signal,
+                                &seq_signal,
                                 &vs_signal,
                                 &ss_signal,
                                 &muted_signal,
                                 &deaf_signal,
+                                &controls_signal,
                                 &dev_rx_signal,
                                 emit_voice.clone(),
                             );
@@ -325,7 +335,10 @@ async fn worker_loop(
                     continue;
                 };
 
-                // Stop any existing voice call before joining a new channel.
+                // Release any active Settings Mic Test stream before opening call WASAPI mic (single-stream invariant).
+                stop_mic_test(&mut mic_test_session, &mut mic_meter_stop, &emit);
+                // Invalidate any stale voice session events before stopping the old session.
+                let new_seq = active_voice_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Ok(mut vs) = voice_shutdown.lock()
                     && let Some(tx) = vs.take()
                 {
@@ -333,6 +346,7 @@ async fn worker_loop(
                 }
 
                 if let Ok(mut pv) = pending_voice.lock() {
+                    pv.voice_seq = new_seq;
                     pv.guild_id = guild_id.clone();
                     pv.channel_id = channel_id.clone();
                     pv.channel_name = channel_name.clone();
@@ -359,8 +373,30 @@ async fn worker_loop(
                     }
                 });
                 let _ = out_tx.try_send(op4);
+
+                // Ring DM / Group DM recipients (best-effort; never blocks joining the voice room).
+                if guild_id.is_none()
+                    && let Some(client) = rest.clone()
+                {
+                    let cid_ring = channel_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = client.ring_dm_call(&cid_ring).await {
+                            tracing::warn!(channel_id = %cid_ring, error = %e, "DM call ring failed");
+                        }
+                    });
+                }
+            }
+            NetCommand::DeclineDmCall { channel_id } => {
+                if let Some(client) = rest.clone() {
+                    tokio::spawn(async move {
+                        if let Err(e) = client.stop_ringing_dm_call(&channel_id).await {
+                            tracing::warn!(channel_id = %channel_id, error = %e, "DM call stop-ringing failed");
+                        }
+                    });
+                }
             }
             NetCommand::LeaveVoice => {
+                active_voice_seq.fetch_add(1, Ordering::AcqRel);
                 if let Ok(mut ss) = stream_shutdown.lock()
                     && let Some(tx) = ss.take()
                 {
@@ -566,13 +602,18 @@ async fn worker_loop(
                 });
             }
             NetCommand::SendMessage {
+                op_id,
                 channel_id,
                 content,
                 reply_to_message_id,
                 attachment_paths,
             } => {
                 let Some(client) = rest.clone() else {
-                    emit(NetEvent::Error("Chưa kết nối tới Discord.".to_string()));
+                    emit(NetEvent::SendMessageFailed {
+                        op_id,
+                        channel_id,
+                        error: "Chưa kết nối tới Discord.".to_string(),
+                    });
                     continue;
                 };
                 let emit_clone = emit.clone();
@@ -586,8 +627,12 @@ async fn worker_loop(
                         )
                         .await
                     {
-                        Ok(()) => emit_clone(NetEvent::MessageSent { channel_id }),
-                        Err(e) => emit_clone(NetEvent::Error(e)),
+                        Ok(()) => emit_clone(NetEvent::MessageSent { op_id, channel_id }),
+                        Err(error) => emit_clone(NetEvent::SendMessageFailed {
+                            op_id,
+                            channel_id,
+                            error,
+                        }),
                     }
                 });
             }
@@ -807,7 +852,43 @@ async fn worker_loop(
                 input_device,
                 output_device,
             } => {
+                if mic_test_session.is_some() {
+                    stop_mic_test(&mut mic_test_session, &mut mic_meter_stop, &emit);
+                    start_mic_test_session(
+                        input_device.as_deref(),
+                        false,
+                        &audio_controls,
+                        &mut mic_test_session,
+                        &mut mic_meter_stop,
+                        &emit,
+                    );
+                }
                 let _ = audio_devices_tx.send((input_device, output_device));
+            }
+            NetCommand::SetAudioTuning {
+                output_gain,
+                mic_gain,
+                noise_gate,
+            } => {
+                audio_controls.set_tuning(output_gain, mic_gain, noise_gate);
+            }
+            NetCommand::StartMicTest { input_device } => {
+                stop_mic_test(&mut mic_test_session, &mut mic_meter_stop, &emit);
+                let in_call = pending_voice
+                    .lock()
+                    .ok()
+                    .is_some_and(|pv| !pv.channel_id.is_empty());
+                start_mic_test_session(
+                    input_device.as_deref(),
+                    in_call,
+                    &audio_controls,
+                    &mut mic_test_session,
+                    &mut mic_meter_stop,
+                    &emit,
+                );
+            }
+            NetCommand::StopMicTest => {
+                stop_mic_test(&mut mic_test_session, &mut mic_meter_stop, &emit);
             }
             NetCommand::MarkGuildRead { channels } => {
                 let Some(client) = rest.clone() else {
@@ -1025,21 +1106,80 @@ fn send_voice_state_flags(
     let _ = out_tx.try_send(op4);
 }
 
+/// Stops any active live microphone test stream and RMS meter ticker cleanly.
+fn stop_mic_test(
+    session: &mut Option<MicTestSession>,
+    meter_stop: &mut Option<watch::Sender<bool>>,
+    emit: &impl Fn(NetEvent),
+) {
+    if let Some(tx) = meter_stop.take() {
+        let _ = tx.send(true);
+    }
+    *session = None;
+    emit(NetEvent::MicTestLevel(0.0));
+}
+
+/// Starts the Settings live RMS meter; opens a temporary WASAPI capture stream only when idle
+/// (`in_call == false`) so an active voice call's microphone stream is never duplicated.
+fn start_mic_test_session<F>(
+    input_device: Option<&str>,
+    in_call: bool,
+    controls: &Arc<AudioControls>,
+    session: &mut Option<MicTestSession>,
+    meter_stop: &mut Option<watch::Sender<bool>>,
+    emit: &F,
+) where
+    F: Fn(NetEvent) + Clone + Send + Sync + 'static,
+{
+    if !in_call {
+        match MicTestSession::start(input_device, Arc::clone(controls)) {
+            Ok(s) => *session = Some(s),
+            Err(e) => {
+                emit(NetEvent::Error(format!("Không mở được Micro để thử: {e}")));
+                return;
+            }
+        }
+    }
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    *meter_stop = Some(stop_tx);
+    let ctrls = Arc::clone(controls);
+    let emit_clone = emit.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(60));
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = tick.tick() => {
+                    emit_clone(NetEvent::MicTestLevel(ctrls.latest_mic_rms()));
+                }
+            }
+        }
+    });
+}
+
 /// Pairs `VOICE_STATE_UPDATE` / `VOICE_SERVER_UPDATE` (for voice calls) and
 /// `STREAM_CREATE` / `STREAM_SERVER_UPDATE` (for Go Live screen sharing).
 #[allow(clippy::too_many_arguments)]
 fn handle_voice_signal<F>(
     sig: GatewayVoiceSignal,
     pending_voice: &Mutex<PendingVoice>,
+    active_voice_seq: &Arc<AtomicU64>,
     voice_shutdown: &Mutex<Option<watch::Sender<bool>>>,
     stream_shutdown: &Mutex<Option<watch::Sender<bool>>>,
     muted: &Arc<AtomicBool>,
     deafened: &Arc<AtomicBool>,
+    audio_controls: &Arc<AudioControls>,
     audio_devices_rx: &watch::Receiver<(Option<String>, Option<String>)>,
     emit: F,
 ) where
     F: Fn(NetEvent) + Send + Sync + 'static,
 {
+    let mut emit_unlaunched_disconnect = false;
     let (maybe_voice, maybe_stream) = {
         let Ok(mut pv) = pending_voice.lock() else {
             return;
@@ -1057,6 +1197,8 @@ fn handle_voice_signal<F>(
                     return;
                 }
                 if channel_id.is_none() {
+                    active_voice_seq.fetch_add(1, Ordering::AcqRel);
+                    let was_launched = pv.launched;
                     if let Ok(mut ss) = stream_shutdown.lock()
                         && let Some(tx) = ss.take()
                     {
@@ -1070,9 +1212,10 @@ fn handle_voice_signal<F>(
                     pv.channel_id.clear();
                     pv.launched = false;
                     pv.stream_launched = false;
-                    return;
+                    emit_unlaunched_disconnect = !was_launched;
+                } else {
+                    pv.session_id = Some(session_id);
                 }
-                pv.session_id = Some(session_id);
             }
             GatewayVoiceSignal::ServerUpdate {
                 guild_id,
@@ -1114,7 +1257,8 @@ fn handle_voice_signal<F>(
             }
         }
 
-        let voice_params = if !pv.launched
+        let voice_params = if !emit_unlaunched_disconnect
+            && !pv.launched
             && let (Some(session_id), Some(token), Some(endpoint)) = (
                 pv.session_id.clone(),
                 pv.token.clone(),
@@ -1125,15 +1269,18 @@ fn handle_voice_signal<F>(
                 .guild_id
                 .clone()
                 .unwrap_or_else(|| pv.channel_id.clone());
-            Some(VoiceConnectParams {
-                server_id,
-                channel_id: pv.channel_id.clone(),
-                channel_name: pv.channel_name.clone(),
-                user_id: pv.self_user_id.clone(),
-                session_id,
-                token,
-                endpoint,
-            })
+            Some((
+                pv.voice_seq,
+                VoiceConnectParams {
+                    server_id,
+                    channel_id: pv.channel_id.clone(),
+                    channel_name: pv.channel_name.clone(),
+                    user_id: pv.self_user_id.clone(),
+                    session_id,
+                    token,
+                    endpoint,
+                },
+            ))
         } else {
             None
         };
@@ -1169,7 +1316,12 @@ fn handle_voice_signal<F>(
         (voice_params, stream_params)
     };
 
-    if let Some(params) = maybe_voice {
+    if emit_unlaunched_disconnect {
+        emit(NetEvent::VoiceDisconnected(None));
+        return;
+    }
+
+    if let Some((session_seq, params)) = maybe_voice {
         let (stop_tx, stop_rx) = watch::channel(false);
         if let Ok(mut vs) = voice_shutdown.lock() {
             if let Some(prev) = vs.take() {
@@ -1179,9 +1331,24 @@ fn handle_voice_signal<F>(
         }
         let m = Arc::clone(muted);
         let d = Arc::clone(deafened);
+        let ctrls = Arc::clone(audio_controls);
         let dev_rx = audio_devices_rx.clone();
+        let seq_guard = Arc::clone(active_voice_seq);
+        let scoped_emit = move |ev: NetEvent| {
+            // Drop stale voice session events if the user already switched channels or hung up.
+            if matches!(
+                ev,
+                NetEvent::VoiceStatus { .. }
+                    | NetEvent::VoiceDisconnected(_)
+                    | NetEvent::VoiceSpeaking { .. }
+            ) && seq_guard.load(Ordering::Acquire) != session_seq
+            {
+                return;
+            }
+            emit(ev);
+        };
         tokio::spawn(async move {
-            voice::run_voice_session(params, m, d, dev_rx, stop_rx, emit).await;
+            voice::run_voice_session(params, m, d, ctrls, dev_rx, stop_rx, scoped_emit).await;
         });
     } else if let Some(s_params) = maybe_stream {
         let (stop_tx, stop_rx) = watch::channel(false);

@@ -37,6 +37,18 @@ pub enum MdNode {
     Timestamp { unix: i64 },
 }
 
+/// Interactive action triggered when the user clicks a rendered `@user` or `#channel` mention pill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownClickAction {
+    OpenProfile {
+        user_id: String,
+        display_name: String,
+    },
+    JumpChannel {
+        channel_id: String,
+    },
+}
+
 /// Context passed into [`render_markdown`] to resolve `@user` / `#channel` mentions and track revealed spoilers.
 pub struct MarkdownRenderCtx<'a> {
     pub message_id: &'a str,
@@ -44,6 +56,8 @@ pub struct MarkdownRenderCtx<'a> {
     pub revealed_spoilers: &'a mut HashSet<(String, usize)>,
     pub resolve_user: &'a dyn Fn(&str) -> Option<String>,
     pub resolve_channel: &'a dyn Fn(&str) -> Option<String>,
+    /// Populated by [`render_markdown`] when a clickable mention pill is clicked in this frame.
+    pub clicked_action: Option<MarkdownClickAction>,
 }
 
 /// Parses Discord markdown into a block+inline AST, keeping code regions verbatim.
@@ -608,6 +622,7 @@ fn render_inline_slice(
                     if resp
                         .response
                         .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Bấm để ẩn spoiler")
                         .clicked()
                     {
@@ -654,23 +669,64 @@ fn render_inline_slice(
                 }
             }
             MdNode::Mention { kind, id } => {
-                let text = match kind {
+                let mention_bg = Color32::from_rgba_unmultiplied(88, 101, 242, 76);
+                let mention_fg = Color32::from_rgb(201, 205, 251);
+                match kind {
                     MentionKind::User => {
-                        let resolved = (ctx.resolve_user)(id);
-                        format!("@{}", resolved.unwrap_or_else(|| format!("user-{}", &id[..id.len().min(4)])))
+                        let display_name = (ctx.resolve_user)(id)
+                            .unwrap_or_else(|| format!("user-{}", &id[..id.len().min(4)]));
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(" @{display_name} "))
+                                        .size(13.0)
+                                        .background_color(mention_bg)
+                                        .color(mention_fg),
+                                )
+                                .frame(false)
+                                .min_size(egui::Vec2::ZERO),
+                            )
+                            .on_hover_text("Mở hồ sơ thành viên")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            ctx.clicked_action = Some(MarkdownClickAction::OpenProfile {
+                                user_id: id.clone(),
+                                display_name,
+                            });
+                        }
                     }
                     MentionKind::Channel => {
                         let resolved = (ctx.resolve_channel)(id);
-                        format!("#{}", resolved.unwrap_or_else(|| "kenh".to_string()))
+                        let text = format!("#{}", resolved.unwrap_or_else(|| "kenh".to_string()));
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(" {text} "))
+                                        .size(13.0)
+                                        .background_color(mention_bg)
+                                        .color(mention_fg),
+                                )
+                                .frame(false)
+                                .min_size(egui::Vec2::ZERO),
+                            )
+                            .on_hover_text("Chuyển tới kênh này")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            ctx.clicked_action = Some(MarkdownClickAction::JumpChannel {
+                                channel_id: id.clone(),
+                            });
+                        }
                     }
-                    MentionKind::Role => format!("@vai-tro-{}", &id[..id.len().min(4)]),
-                };
-                ui.label(
-                    RichText::new(format!(" {text} "))
-                        .size(13.0)
-                        .background_color(Color32::from_rgba_unmultiplied(88, 101, 242, 76))
-                        .color(Color32::from_rgb(201, 205, 251)),
-                );
+                    MentionKind::Role => {
+                        let text = format!("@vai-tro-{}", &id[..id.len().min(4)]);
+                        ui.label(
+                            RichText::new(format!(" {text} "))
+                                .size(13.0)
+                                .background_color(mention_bg)
+                                .color(mention_fg),
+                        );
+                    }
+                }
             }
             MdNode::CustomEmoji { name } => {
                 ui.label(

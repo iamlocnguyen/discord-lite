@@ -17,17 +17,16 @@ use qrcode::{Color as QrColor, QrCode};
 use crate::audio::{AudioDeviceInventory, list_audio_devices};
 use crate::markdown::{MdNode, parse_markdown};
 use crate::models::{
-    ChannelReadState, ChannelSummary, ChatMessage, EmojiKey, FriendInfo, GuildMuteSettings,
-    GuildRole, GuildSummary, LocalUserSettings, MAX_CACHED_MESSAGES, MAX_MESSAGE_LEN,
-    MAX_UPLOAD_BYTES, MemberInfo, MessagePatch, MessageReaction, NetCommand, NetEvent, OpId,
-    PresenceStatus, ScreenShareQuality, UserProfileSummary, VoiceParticipant,
-    highest_role_color, parse_snowflake_u64,
+    ChannelReadState, ChannelSummary, ChatMessage, DmCallInfo, EmojiKey, FriendInfo,
+    GuildMuteSettings, GuildRole, GuildSummary, LocalUserSettings, MAX_CACHED_MESSAGES,
+    MAX_MESSAGE_LEN, MAX_UPLOAD_BYTES, MemberInfo, MessagePatch, MessageReaction, NetCommand,
+    NetEvent, OpId, PresenceStatus, ScreenShareQuality, UserProfileSummary, VoiceParticipant,
+    highest_role_color, parse_snowflake_u64, sanitize_audio_gain, sanitize_noise_gate,
 };
 use crate::worker::WorkerHandle;
 
 use theme::{
-    BG_CHAT, BG_DIVIDER, BG_SIDEBAR, BLURPLE, TEXT_ERROR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS,
-    apply_discord_theme,
+    BG_CHAT, BLURPLE, TEXT_ERROR, TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS, apply_discord_theme,
 };
 
 pub(super) const QUICK_EMOJIS: [&str; 16] = [
@@ -84,6 +83,19 @@ struct ChannelDraft {
     text: String,
     mode: ComposerMode,
     attachments: Vec<PathBuf>,
+}
+
+/// Outgoing message snapshot kept until `MessageSent`/`SendMessageFailed` so failed sends
+/// can roll back safely without overwriting newer drafts.
+#[derive(Clone)]
+pub(super) struct PendingSendBackup {
+    pub op_id: OpId,
+    pub channel_id: String,
+    pub content: String,
+    pub mode: ComposerMode,
+    pub attachment_paths: Vec<PathBuf>,
+    pub draft_revision: u64,
+    pub is_thread: bool,
 }
 
 #[derive(Default)]
@@ -160,6 +172,9 @@ pub(super) enum ChatRowAction {
         message_id: String,
         default_name: String,
     },
+    JumpChannel {
+        channel_id: String,
+    },
     CopyText(String),
 }
 
@@ -196,6 +211,7 @@ pub struct DiscordLiteApp {
     pins_by_channel: HashMap<String, Vec<ChatMessage>>,
     right_drawer: RightDrawer,
     thread_draft: String,
+    thread_ime_composing: bool,
     thread_fetch_op: Option<OpId>,
     thread_create_modal: Option<(String, String, String)>,
     search_query: String,
@@ -211,7 +227,10 @@ pub struct DiscordLiteApp {
     highlighted_message_id: Option<String>,
     hovered_toolbar: Option<(String, Rect)>,
     draft_message: String,
+    draft_revision: u64,
     drafts_by_channel: HashMap<String, ChannelDraft>,
+    pending_sends: HashMap<OpId, PendingSendBackup>,
+    failed_send_backup: Option<PendingSendBackup>,
     composer_mode: ComposerMode,
     staged_attachments: Vec<PathBuf>,
     file_picker_rx: Option<(String, Receiver<Option<PathBuf>>)>,
@@ -230,6 +249,8 @@ pub struct DiscordLiteApp {
     typing_by_channel: HashMap<String, Vec<(String, String, Instant)>>,
     voice_participants: HashMap<String, Vec<VoiceParticipant>>,
     speaking_users: HashSet<String>,
+    dm_calls: HashMap<String, DmCallInfo>,
+    declined_dm_calls: HashSet<(String, Option<String>)>,
     members_by_guild: HashMap<String, Vec<MemberInfo>>,
     show_members_panel: bool,
     profile_popover: Option<UserProfileSummary>,
@@ -240,10 +261,14 @@ pub struct DiscordLiteApp {
     group_dm_selected: HashSet<String>,
     quick_switcher: QuickSwitcherState,
     settings_open: bool,
+    settings_tab: usize,
     topic_modal_open: bool,
     user_settings: LocalUserSettings,
     audio_inventory: AudioDeviceInventory,
+    mic_testing: bool,
+    mic_test_level: f32,
     last_title_mentions: u32,
+    voice_channel_id: Option<String>,
     voice_channel_name: Option<String>,
     voice_status: String,
     voice_dave_active: bool,
@@ -262,6 +287,11 @@ impl DiscordLiteApp {
         apply_discord_theme(&cc.egui_ctx);
         let user_settings = load_local_settings();
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), demo_mode);
+        worker.send(NetCommand::SetAudioTuning {
+            output_gain: user_settings.output_gain,
+            mic_gain: user_settings.mic_gain,
+            noise_gate: user_settings.noise_gate,
+        });
         if !demo_mode {
             if user_settings.preferred_status != PresenceStatus::Online
                 || !user_settings.custom_status.is_empty()
@@ -310,6 +340,7 @@ impl DiscordLiteApp {
             pins_by_channel: HashMap::new(),
             right_drawer: RightDrawer::None,
             thread_draft: String::new(),
+            thread_ime_composing: false,
             thread_fetch_op: None,
             thread_create_modal: None,
             search_query: String::new(),
@@ -325,7 +356,10 @@ impl DiscordLiteApp {
             highlighted_message_id: None,
             hovered_toolbar: None,
             draft_message: String::new(),
+            draft_revision: 0,
             drafts_by_channel: HashMap::new(),
+            pending_sends: HashMap::new(),
+            failed_send_backup: None,
             composer_mode: ComposerMode::Normal,
             staged_attachments: Vec::new(),
             file_picker_rx: None,
@@ -344,6 +378,8 @@ impl DiscordLiteApp {
             typing_by_channel: HashMap::new(),
             voice_participants: HashMap::new(),
             speaking_users: HashSet::new(),
+            dm_calls: HashMap::new(),
+            declined_dm_calls: HashSet::new(),
             members_by_guild: HashMap::new(),
             show_members_panel: true,
             profile_popover: None,
@@ -354,10 +390,14 @@ impl DiscordLiteApp {
             group_dm_selected: HashSet::new(),
             quick_switcher: QuickSwitcherState::default(),
             settings_open: false,
+            settings_tab: 0,
             topic_modal_open: false,
             user_settings,
             audio_inventory: list_audio_devices(),
+            mic_testing: false,
+            mic_test_level: 0.0,
             last_title_mentions: 0,
+            voice_channel_id: None,
             voice_channel_name: None,
             voice_status: String::new(),
             voice_dave_active: false,
@@ -374,6 +414,110 @@ impl DiscordLiteApp {
         let id = self.next_op_id;
         self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
         id
+    }
+
+    /// Joins a guild voice channel or DM call while recording the active `voice_channel_id` for UI sync.
+    pub(super) fn join_voice_channel(
+        &mut self,
+        guild_id: Option<String>,
+        channel_id: String,
+        channel_name: String,
+    ) {
+        if self.voice_channel_id.as_deref() == Some(channel_id.as_str()) {
+            return;
+        }
+        // Enforces the single WASAPI input stream invariant if Settings Mic Test was running.
+        self.mic_testing = false;
+        self.mic_test_level = 0.0;
+        self.declined_dm_calls
+            .retain(|(cid, _)| cid != &channel_id);
+        self.voice_channel_id = Some(channel_id.clone());
+        self.worker.send(NetCommand::JoinVoice {
+            guild_id,
+            channel_id,
+            channel_name,
+        });
+    }
+
+    /// Returns the active incoming ringing DM/group call for `self_user_id` unless the user is
+    /// already connected to that call or explicitly declined this ring instance.
+    pub(super) fn active_incoming_dm_call(&self) -> Option<&DmCallInfo> {
+        if self.self_user_id.is_empty() {
+            return None;
+        }
+        self.dm_calls.values().find(|call| {
+            self.voice_channel_id.as_deref() != Some(call.channel_id.as_str())
+                && call
+                    .ringing_user_ids
+                    .iter()
+                    .any(|uid| uid == &self.self_user_id)
+                && !self
+                    .declined_dm_calls
+                    .contains(&(call.channel_id.clone(), call.message_id.clone()))
+        })
+    }
+
+    /// Declines an incoming DM call: suppresses local banner immediately and notifies Discord REST.
+    pub(super) fn decline_dm_call(&mut self, channel_id: String, message_id: Option<String>) {
+        self.declined_dm_calls
+            .insert((channel_id.clone(), message_id));
+        if let Some(call) = self.dm_calls.get_mut(&channel_id) {
+            call.ringing_user_ids.retain(|id| id != &self.self_user_id);
+        }
+        self.worker.send(NetCommand::DeclineDmCall { channel_id });
+    }
+
+    /// Switches view and selects a channel referenced by `#channel` mention clicks or call actions.
+    pub(super) fn jump_to_channel(&mut self, channel_id: &str) {
+        for g in &self.guilds {
+            if let Some(ch) = g
+                .channels
+                .iter()
+                .find(|c| c.id == channel_id && !c.is_category)
+            {
+                let gid = g.id.clone();
+                let cid = ch.id.clone();
+                let cname = ch.name.clone();
+                if ch.is_voice {
+                    self.join_voice_channel(Some(gid), cid, cname);
+                } else {
+                    self.active_view = ActiveView::Guild(gid);
+                    self.dm_home_active = false;
+                    self.select_channel(cid, cname);
+                }
+                return;
+            }
+        }
+        if let Some(dm) = self.dms.iter().find(|c| c.id == channel_id) {
+            let cid = dm.id.clone();
+            let cname = dm.name.clone();
+            self.active_view = ActiveView::DirectMessages;
+            self.dm_home_active = false;
+            self.select_channel(cid, cname);
+            return;
+        }
+        self.last_error = Some("Không tìm thấy kênh được nhắc tới trong phiên hiện tại.".to_string());
+    }
+
+    /// Restores `failed_send_backup` on explicit user request when auto-rollback was skipped to
+    /// protect newer text or channel navigation.
+    pub(super) fn restore_failed_send_backup(&mut self) {
+        let Some(backup) = self.failed_send_backup.take() else {
+            return;
+        };
+        if backup.is_thread {
+            self.right_drawer = RightDrawer::Thread(backup.channel_id);
+            self.thread_draft = backup.content;
+        } else {
+            if self.selected_channel_id.as_deref() != Some(backup.channel_id.as_str()) {
+                self.jump_to_channel(&backup.channel_id);
+            }
+            self.draft_message = backup.content;
+            self.composer_mode = backup.mode;
+            self.staged_attachments = backup.attachment_paths;
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+        }
+        self.last_error = None;
     }
 
     fn process_events(&mut self, ctx: &egui::Context) {
@@ -953,11 +1097,90 @@ impl DiscordLiteApp {
                     st.last_read_message_id = Some(message_id);
                     st.mention_count = 0;
                 }
-                NetEvent::MessageSent { channel_id } => {
+                NetEvent::MessageSent { op_id, channel_id } => {
+                    self.pending_sends.remove(&op_id);
+                    if self
+                        .failed_send_backup
+                        .as_ref()
+                        .is_some_and(|b| b.op_id == op_id)
+                    {
+                        self.failed_send_backup = None;
+                    }
                     self.last_error = None;
                     if self.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
                         self.scroll_to_bottom = true;
                     }
+                }
+                NetEvent::SendMessageFailed {
+                    op_id,
+                    channel_id,
+                    error,
+                } => {
+                    if let Some(backup) = self.pending_sends.remove(&op_id) {
+                        // Only auto-restore into the active editor when the user has not moved
+                        // elsewhere or started typing a replacement message.
+                        if !backup.is_thread
+                            && self.selected_channel_id.as_deref() == Some(channel_id.as_str())
+                            && self.draft_message.is_empty()
+                            && self.staged_attachments.is_empty()
+                            && self.draft_revision == backup.draft_revision
+                        {
+                            self.draft_message = backup.content;
+                            self.composer_mode = backup.mode;
+                            self.staged_attachments = backup.attachment_paths;
+                            self.draft_revision = self.draft_revision.wrapping_add(1);
+                            self.failed_send_backup = None;
+                        } else if backup.is_thread
+                            && matches!(&self.right_drawer, RightDrawer::Thread(tid) if tid == &backup.channel_id)
+                            && self.thread_draft.is_empty()
+                        {
+                            self.thread_draft = backup.content;
+                            self.failed_send_backup = None;
+                        } else {
+                            self.failed_send_backup = Some(backup);
+                        }
+                    }
+                    self.last_error = Some(error);
+                }
+                NetEvent::DmCallUpdated(info) => {
+                    let ch_id = info.channel_id.clone();
+                    let was_ringing = self
+                        .dm_calls
+                        .get(&ch_id)
+                        .is_some_and(|prev| prev.ringing_user_ids.contains(&self.self_user_id));
+                    let is_ringing = !self.self_user_id.is_empty()
+                        && info.ringing_user_ids.contains(&self.self_user_id)
+                        && !self
+                            .declined_dm_calls
+                            .contains(&(ch_id.clone(), info.message_id.clone()));
+                    self.dm_calls.insert(ch_id.clone(), info);
+                    if !was_ringing
+                        && is_ringing
+                        && self.voice_channel_id.as_deref() != Some(ch_id.as_str())
+                        && !ctx.input(|i| i.focused)
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    }
+                }
+                NetEvent::DmCallDeleted {
+                    channel_id,
+                    message_id,
+                } => {
+                    let should_remove = self.dm_calls.get(&channel_id).is_some_and(|cur| {
+                        message_id.is_none()
+                            || cur.message_id.is_none()
+                            || cur.message_id == message_id
+                    });
+                    if should_remove {
+                        self.dm_calls.remove(&channel_id);
+                        self.declined_dm_calls
+                            .retain(|(cid, _)| cid != &channel_id);
+                    }
+                }
+                NetEvent::MicTestLevel(lvl) => {
+                    self.mic_test_level = lvl;
                 }
                 NetEvent::VoiceStatus {
                     channel_name,
@@ -969,6 +1192,7 @@ impl DiscordLiteApp {
                     self.voice_dave_active = dave_active;
                 }
                 NetEvent::VoiceDisconnected(err) => {
+                    self.voice_channel_id = None;
                     self.voice_channel_name = None;
                     self.voice_status.clear();
                     self.voice_dave_active = false;
@@ -1039,15 +1263,29 @@ impl DiscordLiteApp {
         self.typing_by_channel.clear();
         self.voice_participants.clear();
         self.speaking_users.clear();
+        self.voice_channel_id = None;
+        self.voice_channel_name = None;
+        self.voice_status.clear();
+        self.voice_dave_active = false;
+        self.screen_sharing = false;
+        self.screen_share_status.clear();
         self.members_by_guild.clear();
         self.profile_popover = None;
         self.group_dm_modal_open = false;
         self.group_dm_selected.clear();
         self.staged_attachments.clear();
         self.drafts_by_channel.clear();
+        self.pending_sends.clear();
+        self.failed_send_backup = None;
+        self.dm_calls.clear();
+        self.declined_dm_calls.clear();
+        self.mic_testing = false;
+        self.mic_test_level = 0.0;
+        self.thread_ime_composing = false;
         self.composer_mode = ComposerMode::Normal;
         self.quick_switcher.open = false;
         self.settings_open = false;
+        self.settings_tab = 0;
         self.topic_modal_open = false;
     }
 
@@ -1453,6 +1691,7 @@ impl DiscordLiteApp {
         self.selected_channel_id = Some(id.clone());
         self.selected_channel_name = name;
         self.draft_message = restored.text;
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.composer_mode = restored.mode;
         self.staged_attachments = restored.attachments;
         self.show_emoji_picker = false;
@@ -1549,7 +1788,8 @@ impl DiscordLiteApp {
             return;
         }
 
-        match std::mem::take(&mut self.composer_mode) {
+        let mode = std::mem::take(&mut self.composer_mode);
+        match mode {
             ComposerMode::Edit { message_id } => {
                 if trimmed.is_empty() {
                     self.composer_mode = ComposerMode::Edit { message_id };
@@ -1557,31 +1797,43 @@ impl DiscordLiteApp {
                     return;
                 }
                 self.draft_message.clear();
+                self.draft_revision = self.draft_revision.wrapping_add(1);
                 self.worker.send(NetCommand::EditMessage {
                     channel_id,
                     message_id,
                     content: trimmed,
                 });
             }
-            ComposerMode::Reply {
-                message_id,
-                author_name,
-                snippet,
-            } => {
+            mode @ ComposerMode::Reply { .. } => {
                 if trimmed.is_empty() && self.staged_attachments.is_empty() {
-                    self.composer_mode = ComposerMode::Reply {
-                        message_id,
-                        author_name,
-                        snippet,
-                    };
+                    self.composer_mode = mode;
                     return;
                 }
+                let reply_to = match &mode {
+                    ComposerMode::Reply { message_id, .. } => Some(message_id.clone()),
+                    _ => None,
+                };
                 let attachments = std::mem::take(&mut self.staged_attachments);
-                self.draft_message.clear();
+                let raw_draft = std::mem::take(&mut self.draft_message);
+                self.draft_revision = self.draft_revision.wrapping_add(1);
+                let op_id = self.alloc_op_id();
+                self.pending_sends.insert(
+                    op_id,
+                    PendingSendBackup {
+                        op_id,
+                        channel_id: channel_id.clone(),
+                        content: raw_draft,
+                        mode,
+                        attachment_paths: attachments.clone(),
+                        draft_revision: self.draft_revision,
+                        is_thread: false,
+                    },
+                );
                 self.worker.send(NetCommand::SendMessage {
+                    op_id,
                     channel_id,
                     content: trimmed,
-                    reply_to_message_id: Some(message_id),
+                    reply_to_message_id: reply_to,
                     attachment_paths: attachments,
                 });
             }
@@ -1590,8 +1842,23 @@ impl DiscordLiteApp {
                     return;
                 }
                 let attachments = std::mem::take(&mut self.staged_attachments);
-                self.draft_message.clear();
+                let raw_draft = std::mem::take(&mut self.draft_message);
+                self.draft_revision = self.draft_revision.wrapping_add(1);
+                let op_id = self.alloc_op_id();
+                self.pending_sends.insert(
+                    op_id,
+                    PendingSendBackup {
+                        op_id,
+                        channel_id: channel_id.clone(),
+                        content: raw_draft,
+                        mode: ComposerMode::Normal,
+                        attachment_paths: attachments.clone(),
+                        draft_revision: self.draft_revision,
+                        is_thread: false,
+                    },
+                );
                 self.worker.send(NetCommand::SendMessage {
+                    op_id,
                     channel_id,
                     content: trimmed,
                     reply_to_message_id: None,
@@ -1627,6 +1894,7 @@ impl DiscordLiteApp {
                 } => {
                     self.composer_mode = ComposerMode::Edit { message_id };
                     self.draft_message = content;
+                    self.draft_revision = self.draft_revision.wrapping_add(1);
                     self.staged_attachments.clear();
                     self.reaction_picker_target = None;
                 }
@@ -1675,6 +1943,9 @@ impl DiscordLiteApp {
                 } => {
                     self.thread_create_modal =
                         Some((channel_id.to_string(), message_id, default_name));
+                }
+                ChatRowAction::JumpChannel { channel_id } => {
+                    self.jump_to_channel(&channel_id);
                 }
                 ChatRowAction::CopyText(text) => {
                     ctx.copy_text(text);
@@ -1816,17 +2087,37 @@ impl DiscordLiteApp {
 
     fn render_login(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG_CHAT))
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(20, 22, 36)))
             .show(ui, |ui| {
+                // Subtle Discord-like Blurple glow backdrop painted behind the floating login card.
+                let full = ui.max_rect();
+                ui.painter().circle_filled(
+                    Pos2::new(full.left() + full.width() * 0.16, full.top() + full.height() * 0.22),
+                    240.0,
+                    Color32::from_rgba_unmultiplied(88, 101, 242, 34),
+                );
+                ui.painter().circle_filled(
+                    Pos2::new(full.right() - full.width() * 0.15, full.bottom() - full.height() * 0.18),
+                    260.0,
+                    Color32::from_rgba_unmultiplied(88, 101, 242, 24),
+                );
+
                 ui.vertical_centered(|ui| {
-                    ui.add_space(56.0);
+                    let top_pad = ((full.height() - 430.0) * 0.42).max(32.0);
+                    ui.add_space(top_pad);
                     egui::Frame::NONE
-                        .fill(BG_SIDEBAR)
-                        .stroke(egui::Stroke::new(1.0, BG_DIVIDER))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(28))
+                        .fill(BG_CHAT)
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(30, 31, 34)))
+                        .shadow(egui::Shadow {
+                            offset: [0, 8],
+                            blur: 24,
+                            spread: 0,
+                            color: Color32::from_black_alpha(120),
+                        })
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(32))
                         .show(ui, |ui| {
-                            ui.set_max_width(740.0);
+                            ui.set_max_width(760.0);
                             ui.columns(2, |cols| {
                                 self.render_login_left_column(&mut cols[0]);
                                 self.render_login_qr_column(&mut cols[1]);
@@ -1837,18 +2128,21 @@ impl DiscordLiteApp {
     }
 
     fn render_login_left_column(&mut self, ui: &mut egui::Ui) {
-        ui.heading(
-            RichText::new("Chào mừng trở lại!")
-                .size(22.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new("Rất vui được gặp lại bạn trên Discord Lite!")
-                .size(13.0)
-                .color(TEXT_MUTED),
-        );
-        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            ui.heading(
+                RichText::new("Chào mừng trở lại!")
+                    .size(23.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Rất vui được gặp lại bạn trên Discord Lite!")
+                    .size(13.5)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(20.0);
 
         if let ConnectionState::AwaitingMfa { ticket } = self.state.clone() {
             ui.label(
@@ -1858,21 +2152,30 @@ impl DiscordLiteApp {
                     .color(TEXT_MUTED),
             );
             ui.add_space(6.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.mfa_code_input)
-                    .hint_text("123456")
-                    .desired_width(310.0),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.add_space(14.0);
+            let mut enter = false;
+            egui::Frame::NONE
+                .fill(theme::BG_SEARCH)
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.mfa_code_input)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("123456")
+                            .desired_width(300.0),
+                    );
+                    enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                });
+            ui.add_space(16.0);
             let btn =
                 egui::Button::new(RichText::new("Xác nhận 2FA").color(Color32::WHITE).strong())
                     .fill(BLURPLE)
-                    .min_size(Vec2::new(310.0, 36.0));
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(320.0, 40.0));
             if ui.add(btn).clicked() || enter {
                 self.trigger_mfa_submit(ticket);
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             if ui.link("Quay lại đăng nhập").clicked() {
                 self.state = ConnectionState::LoggedOut;
                 self.last_error = None;
@@ -1886,14 +2189,21 @@ impl DiscordLiteApp {
                     .strong()
                     .color(TEXT_MUTED),
             );
-            ui.add_space(4.0);
-            ui.add_enabled(
-                !is_busy,
-                egui::TextEdit::singleline(&mut self.email_input)
-                    .hint_text("email@example.com")
-                    .desired_width(310.0),
-            );
-            ui.add_space(12.0);
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(theme::BG_SEARCH)
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !is_busy,
+                        egui::TextEdit::singleline(&mut self.email_input)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("email@example.com")
+                            .desired_width(300.0),
+                    );
+                });
+            ui.add_space(14.0);
 
             ui.label(
                 RichText::new("MẬT KHẨU")
@@ -1901,16 +2211,24 @@ impl DiscordLiteApp {
                     .strong()
                     .color(TEXT_MUTED),
             );
-            ui.add_space(4.0);
-            let pass_resp = ui.add_enabled(
-                !is_busy,
-                egui::TextEdit::singleline(&mut self.password_input)
-                    .password(true)
-                    .hint_text("••••••••")
-                    .desired_width(310.0),
-            );
-            let enter_login = pass_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.add_space(16.0);
+            ui.add_space(6.0);
+            let mut enter_login = false;
+            egui::Frame::NONE
+                .fill(theme::BG_SEARCH)
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    let pass_resp = ui.add_enabled(
+                        !is_busy,
+                        egui::TextEdit::singleline(&mut self.password_input)
+                            .frame(egui::Frame::NONE)
+                            .password(true)
+                            .hint_text("••••••••")
+                            .desired_width(300.0),
+                    );
+                    enter_login = pass_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                });
+            ui.add_space(18.0);
 
             let btn = egui::Button::new(
                 RichText::new(if is_busy {
@@ -1918,11 +2236,13 @@ impl DiscordLiteApp {
                 } else {
                     "Đăng nhập"
                 })
+                .size(14.5)
                 .color(Color32::WHITE)
                 .strong(),
             )
             .fill(BLURPLE)
-            .min_size(Vec2::new(310.0, 38.0));
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(320.0, 40.0));
 
             if (ui.add_enabled(!is_busy, btn).clicked() || enter_login) && !is_busy {
                 self.trigger_password_login();
@@ -1941,17 +2261,30 @@ impl DiscordLiteApp {
             }
 
             if self.show_token_fallback {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        !is_busy,
-                        egui::TextEdit::singleline(&mut self.token_input)
-                            .password(true)
-                            .hint_text("Dán token...")
-                            .desired_width(225.0),
-                    );
+                    egui::Frame::NONE
+                        .fill(theme::BG_SEARCH)
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.add_enabled(
+                                !is_busy,
+                                egui::TextEdit::singleline(&mut self.token_input)
+                                    .frame(egui::Frame::NONE)
+                                    .password(true)
+                                    .hint_text("Dán token...")
+                                    .desired_width(226.0),
+                            );
+                        });
                     if ui
-                        .add_enabled(!is_busy, egui::Button::new("Vào").fill(BLURPLE))
+                        .add_enabled(
+                            !is_busy,
+                            egui::Button::new(RichText::new("Vào").color(Color32::WHITE))
+                                .fill(BLURPLE)
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(56.0, 30.0)),
+                        )
                         .clicked()
                     {
                         self.last_error = None;
@@ -2123,12 +2456,31 @@ fn load_local_settings() -> LocalUserSettings {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let defaults = LocalUserSettings::default();
+    let output_gain = val
+        .get("output_gain")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| sanitize_audio_gain(v as f32))
+        .unwrap_or(defaults.output_gain);
+    let mic_gain = val
+        .get("mic_gain")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| sanitize_audio_gain(v as f32))
+        .unwrap_or(defaults.mic_gain);
+    let noise_gate = val
+        .get("noise_gate")
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| sanitize_noise_gate(v as f32))
+        .unwrap_or(defaults.noise_gate);
     LocalUserSettings {
         preferred_status: status,
         custom_status,
         cozy_mode,
         input_device,
         output_device,
+        output_gain,
+        mic_gain,
+        noise_gate,
     }
 }
 
@@ -2145,6 +2497,9 @@ pub(super) fn save_local_settings(settings: &LocalUserSettings) {
         "cozy_mode": settings.cozy_mode,
         "input_device": settings.input_device,
         "output_device": settings.output_device,
+        "output_gain": sanitize_audio_gain(settings.output_gain),
+        "mic_gain": sanitize_audio_gain(settings.mic_gain),
+        "noise_gate": sanitize_noise_gate(settings.noise_gate),
     });
     let _ = std::fs::write(path, body.to_string());
 }

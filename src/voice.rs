@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use davey::{DaveSession, MediaType, ProposalsOperationType};
+use davey::{DaveSession, MediaType, OPUS_SILENCE_PACKET, ProposalsOperationType, SessionStatus};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::UdpSocket;
@@ -15,10 +15,83 @@ use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::audio::AudioEngine;
+use crate::audio::{AudioControls, AudioEngine};
 use crate::models::NetEvent;
 
 const TRANSPORT_MODE: &str = "aead_xchacha20_poly1305_rtpsize";
+const DAVE_MARKER_BYTES: [u8; 2] = [0xFA, 0xFA];
+
+/// Tracks authoritative DAVE E2EE protocol state independently of `DaveSession::is_ready()`,
+/// because `davey 0.2.0`'s `reset()` preserves key state across downgrades (`protocol_version = 0`).
+struct DaveController {
+    session: Option<DaveSession>,
+    protocol_version: u16,
+    external_sender_set: bool,
+    pending_epoch_1: bool,
+    key_package_sent: bool,
+    pending_transitions: HashMap<u16, u16>,
+    self_uid: u64,
+    channel_u64: u64,
+}
+
+impl DaveController {
+    fn new(self_uid: u64, channel_u64: u64) -> Self {
+        Self {
+            session: None,
+            protocol_version: 0,
+            external_sender_set: false,
+            pending_epoch_1: false,
+            key_package_sent: false,
+            pending_transitions: HashMap::new(),
+            self_uid,
+            channel_u64,
+        }
+    }
+
+    /// Returns `true` only when DAVE E2EE is actively encrypting outbound media.
+    fn is_dave_active(&self) -> bool {
+        self.protocol_version > 0
+            && self
+                .session
+                .as_ref()
+                .is_some_and(DaveSession::can_encrypt)
+    }
+
+    /// Initializes or re-initializes the local `DaveSession` with 10s receive passthrough enabled.
+    fn ensure_or_reinit_session(&mut self, ver: NonZeroU16, reinit_if_present: bool) -> bool {
+        if let Some(ref mut sess) = self.session {
+            if reinit_if_present && sess.reinit(ver, self.self_uid, self.channel_u64, None).is_err()
+            {
+                return false;
+            }
+            sess.set_passthrough_mode(true, Some(10));
+            true
+        } else if let Ok(mut sess) = DaveSession::new(ver, self.self_uid, self.channel_u64, None) {
+            sess.set_passthrough_mode(true, Some(10));
+            self.session = Some(sess);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Emits a single-use MLS Key Package (`Op 26`) once both External Sender and group intent are ready.
+    fn maybe_create_key_package(&mut self) -> Option<Vec<u8>> {
+        if !self.external_sender_set
+            || self.key_package_sent
+            || (!self.pending_epoch_1 && self.protocol_version == 0)
+        {
+            return None;
+        }
+        let sess = self.session.as_mut()?;
+        if sess.status() != SessionStatus::PENDING {
+            return None;
+        }
+        let kp = sess.create_key_package().ok()?;
+        self.key_package_sent = true;
+        Some(kp)
+    }
+}
 
 /// Parameters required to establish a Discord Voice Gateway v8 + UDP/DAVE call session.
 #[derive(Debug, Clone)]
@@ -46,6 +119,7 @@ pub async fn run_voice_session<F>(
     params: VoiceConnectParams,
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
+    controls: Arc<AudioControls>,
     mut audio_devices_rx: watch::Receiver<(Option<String>, Option<String>)>,
     mut shutdown_rx: watch::Receiver<bool>,
     emit: F,
@@ -104,8 +178,10 @@ pub async fn run_voice_session<F>(
     let self_uid: u64 = params.user_id.parse().unwrap_or(0);
     let channel_u64: u64 = params.channel_id.parse().unwrap_or(0);
 
-    let dave: Arc<Mutex<Option<DaveSession>>> = Arc::new(Mutex::new(None));
+    let dave: Arc<Mutex<DaveController>> =
+        Arc::new(Mutex::new(DaveController::new(self_uid, channel_u64)));
     let ssrc_to_user: Arc<Mutex<HashMap<u32, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut connected_users: HashSet<u64> = HashSet::new();
 
     let mut my_ssrc: u32 = 0;
     let mut udp_socket: Option<Arc<UdpSocket>> = None;
@@ -150,6 +226,17 @@ pub async fn run_voice_session<F>(
                             user_id: params.user_id.clone(),
                             speaking: now_speaking,
                         });
+                        if my_ssrc != 0 {
+                            let speaking_msg = serde_json::json!({
+                                "op": 5,
+                                "d": {
+                                    "speaking": if now_speaking { 1 } else { 0 },
+                                    "delay": 0,
+                                    "ssrc": my_ssrc
+                                }
+                            });
+                            let _ = write.send(WsMessage::Text(speaking_msg.to_string().into())).await;
+                        }
                     }
                 }
             }
@@ -256,18 +343,31 @@ pub async fn run_voice_session<F>(
                                 };
 
                                 let dave_ver = d.get("dave_protocol_version").and_then(Value::as_u64).unwrap_or(0) as u16;
-                                let dave_on = dave_ver > 0;
-                                if let Some(ver_nz) = NonZeroU16::new(dave_ver)
-                                    && let Ok(sess) = DaveSession::new(ver_nz, self_uid, channel_u64, None)
-                                    && let Ok(mut guard) = dave.lock()
-                                {
-                                    *guard = Some(sess);
-                                }
+                                let dave_on = if let Ok(mut ctrl) = dave.lock() {
+                                    ctrl.protocol_version = dave_ver;
+                                    ctrl.external_sender_set = false;
+                                    ctrl.pending_epoch_1 = false;
+                                    ctrl.key_package_sent = false;
+                                    ctrl.pending_transitions.clear();
+                                    if let Some(ver_nz) = NonZeroU16::new(dave_ver) {
+                                        ctrl.session = None;
+                                        ctrl.ensure_or_reinit_session(ver_nz, false);
+                                    } else {
+                                        ctrl.session = None;
+                                    }
+                                    ctrl.is_dave_active()
+                                } else {
+                                    false
+                                };
 
-                                // Announce speaking capability so SFU forwards our RTP packets.
+                                // Announce initial speaking capability so SFU forwards our RTP stream.
                                 let speaking = serde_json::json!({
                                     "op": 5,
-                                    "d": { "speaking": 1, "delay": 0, "ssrc": my_ssrc }
+                                    "d": {
+                                        "speaking": if muted.load(Ordering::Relaxed) { 0 } else { 1 },
+                                        "delay": 0,
+                                        "ssrc": my_ssrc
+                                    }
                                 });
                                 let _ = write.send(WsMessage::Text(speaking.to_string().into())).await;
 
@@ -279,13 +379,19 @@ pub async fn run_voice_session<F>(
                                     media_shutdown_tx = Some(m_tx);
 
                                     let (in_dev, out_dev) = audio_devices_rx.borrow().clone();
-                                    match AudioEngine::start_with_devices(
+                                    match AudioEngine::start_with_devices_and_controls(
                                         Arc::clone(&muted),
                                         Arc::clone(&deafened),
                                         in_dev.as_deref(),
                                         out_dev.as_deref(),
+                                        Arc::clone(&controls),
                                     ) {
                                         Ok((engine, mic_rx)) => {
+                                            if let Some(warn_msg) = engine.take_startup_warning() {
+                                                emit(NetEvent::Error(format!(
+                                                    "Cảnh báo thiết bị thoại: {warn_msg}"
+                                                )));
+                                            }
                                             let eng_arc = Arc::new(engine);
                                             active_audio = Some(Arc::clone(&eng_arc));
                                             spawn_media_loops(
@@ -293,6 +399,7 @@ pub async fn run_voice_session<F>(
                                                 remote,
                                                 my_ssrc,
                                                 secret_key,
+                                                Arc::clone(&muted),
                                                 eng_arc,
                                                 mic_rx,
                                                 Arc::clone(&dave),
@@ -331,16 +438,89 @@ pub async fn run_voice_session<F>(
                                     });
                                 }
                             }
+                            // Op 9: Resumed -> refresh speaking capability
+                            9 => {
+                                if my_ssrc != 0 {
+                                    let speaking = serde_json::json!({
+                                        "op": 5,
+                                        "d": {
+                                            "speaking": if muted.load(Ordering::Relaxed) { 0 } else { 1 },
+                                            "delay": 0,
+                                            "ssrc": my_ssrc
+                                        }
+                                    });
+                                    let _ = write.send(WsMessage::Text(speaking.to_string().into())).await;
+                                }
+                            }
+                            // Op 11: Clients Connect -> track connected user_ids
+                            11 => {
+                                if let Some(arr) = d.get("user_ids").and_then(Value::as_array) {
+                                    for v in arr {
+                                        if let Some(uid) = v.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                                            connected_users.insert(uid);
+                                        }
+                                    }
+                                }
+                            }
+                            // Op 13: Client Disconnect -> free participant SSRC buffer and clear speaking ring
+                            13 => {
+                                if let Some(uid_str) = d.get("user_id").and_then(Value::as_str) {
+                                    if let Ok(uid) = uid_str.parse::<u64>() {
+                                        connected_users.remove(&uid);
+                                        let removed_ssrcs: Vec<u32> = if let Ok(mut map) = ssrc_to_user.lock() {
+                                            let keys: Vec<u32> = map
+                                                .iter()
+                                                .filter_map(|(&ssrc, &u)| (u == uid).then_some(ssrc))
+                                                .collect();
+                                            for ssrc in &keys {
+                                                map.remove(ssrc);
+                                            }
+                                            keys
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        if let Some(ref engine) = active_audio {
+                                            for ssrc in removed_ssrcs {
+                                                engine.remove_ssrc(ssrc);
+                                            }
+                                        }
+                                    }
+                                    emit(NetEvent::VoiceSpeaking {
+                                        user_id: uid_str.to_string(),
+                                        speaking: false,
+                                    });
+                                }
+                            }
                             // Op 21: DAVE Prepare Transition
                             21 => {
                                 let tid = d.get("transition_id").and_then(Value::as_u64).unwrap_or(0) as u16;
                                 let ver = d.get("protocol_version").and_then(Value::as_u64).unwrap_or(0) as u16;
-                                if let Ok(mut guard) = dave.lock()
-                                    && let Some(ref mut sess) = *guard
-                                {
-                                    let _ = sess.prepare_transition(tid, ver);
-                                }
-                                if tid != 0 {
+                                let immediate_active = if let Ok(mut ctrl) = dave.lock() {
+                                    ctrl.pending_transitions.insert(tid, ver);
+                                    if let Some(ref mut sess) = ctrl.session {
+                                        if ver == 0 {
+                                            // Allow unencrypted frames during downgrade transition.
+                                            sess.set_passthrough_mode(true, Some(10));
+                                        }
+                                        let _ = sess.prepare_transition(tid, ver);
+                                    }
+                                    if tid == 0 {
+                                        ctrl.pending_transitions.remove(&tid);
+                                        ctrl.protocol_version = ver;
+                                        Some(ctrl.is_dave_active())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(dave_on) = immediate_active {
+                                    emit(NetEvent::VoiceStatus {
+                                        channel_name: ch_name.clone(),
+                                        status: "Đã kết nối thoại".to_string(),
+                                        dave_active: dave_on,
+                                    });
+                                } else {
                                     let ready_msg = serde_json::json!({
                                         "op": 23,
                                         "d": { "transition_id": tid }
@@ -351,11 +531,27 @@ pub async fn run_voice_session<F>(
                             // Op 22: DAVE Execute Transition
                             22 => {
                                 let tid = d.get("transition_id").and_then(Value::as_u64).unwrap_or(0) as u16;
-                                let active = if let Ok(mut guard) = dave.lock()
-                                    && let Some(ref mut sess) = *guard
-                                {
-                                    let _ = sess.execute_transition(tid);
-                                    sess.is_ready()
+                                let active = if let Ok(mut ctrl) = dave.lock() {
+                                    let new_ver = ctrl.pending_transitions.remove(&tid);
+                                    if let Some(ref mut sess) = ctrl.session {
+                                        let _ = sess.execute_transition(tid);
+                                        if let Some(ver) = new_ver {
+                                            if ver > 0 {
+                                                // Disable passthrough after 10s grace window once DAVE is active.
+                                                sess.set_passthrough_mode(false, Some(10));
+                                            } else {
+                                                sess.set_passthrough_mode(true, None);
+                                            }
+                                        }
+                                    }
+                                    if let Some(ver) = new_ver {
+                                        ctrl.protocol_version = ver;
+                                        if ver == 0 {
+                                            ctrl.pending_epoch_1 = false;
+                                            ctrl.key_package_sent = false;
+                                        }
+                                    }
+                                    ctrl.is_dave_active()
                                 } else {
                                     false
                                 };
@@ -365,22 +561,21 @@ pub async fn run_voice_session<F>(
                                     dave_active: active,
                                 });
                             }
-                            // Op 24: DAVE Prepare Epoch
+                            // Op 24: DAVE Prepare Epoch (only epoch == 1 resets into a new MLS group)
                             24 => {
                                 let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
                                 let ver = d.get("protocol_version").and_then(Value::as_u64).unwrap_or(1) as u16;
                                 let kp_opt = if epoch == 1
                                     && let Some(ver_nz) = NonZeroU16::new(ver)
-                                    && let Ok(mut guard) = dave.lock()
+                                    && let Ok(mut ctrl) = dave.lock()
                                 {
-                                    if let Some(ref mut sess) = *guard {
-                                        let _ = sess.reinit(ver_nz, self_uid, channel_u64, None);
-                                    } else if let Ok(sess) = DaveSession::new(ver_nz, self_uid, channel_u64, None) {
-                                        *guard = Some(sess);
+                                    if ctrl.ensure_or_reinit_session(ver_nz, true) {
+                                        ctrl.pending_epoch_1 = true;
+                                        ctrl.key_package_sent = false;
+                                        ctrl.maybe_create_key_package()
+                                    } else {
+                                        None
                                     }
-                                    guard
-                                        .as_mut()
-                                        .and_then(|sess| sess.create_key_package().ok())
                                 } else {
                                     None
                                 };
@@ -405,18 +600,17 @@ pub async fn run_voice_session<F>(
                         let body = &bin[3..];
 
                         match op {
-                            // Op 25: External Sender -> set external sender & send Op 26 Key Package
+                            // Op 25: External Sender -> configure external sender and emit Op 26 once when ready
                             25 => {
-                                let kp_opt = if let Ok(mut guard) = dave.lock() {
-                                    if guard.is_none()
-                                        && let Some(ver) = NonZeroU16::new(davey::DAVE_PROTOCOL_VERSION)
-                                        && let Ok(sess) = DaveSession::new(ver, self_uid, channel_u64, None)
+                                let kp_opt = if let Ok(mut ctrl) = dave.lock()
+                                    && let Some(ver) = NonZeroU16::new(davey::DAVE_PROTOCOL_VERSION)
+                                    && ctrl.ensure_or_reinit_session(ver, false)
+                                {
+                                    if let Some(ref mut sess) = ctrl.session
+                                        && sess.set_external_sender(body).is_ok()
                                     {
-                                        *guard = Some(sess);
-                                    }
-                                    if let Some(ref mut sess) = *guard {
-                                        let _ = sess.set_external_sender(body);
-                                        sess.create_key_package().ok()
+                                        ctrl.external_sender_set = true;
+                                        ctrl.maybe_create_key_package()
                                     } else {
                                         None
                                     }
@@ -440,10 +634,16 @@ pub async fn run_voice_session<F>(
                                 } else {
                                     ProposalsOperationType::APPEND
                                 };
-                                let commit_opt = if let Ok(mut guard) = dave.lock()
-                                    && let Some(ref mut sess) = *guard
+                                let commit_opt = if let Ok(mut ctrl) = dave.lock()
+                                    && let Some(ref mut sess) = ctrl.session
                                 {
-                                    sess.process_proposals(op_type, &body[1..], None).ok().flatten()
+                                    match sess.process_proposals(op_type, &body[1..], None) {
+                                        Ok(cw) => cw,
+                                        Err(e) => {
+                                            tracing::warn!(error = ?e, "DAVE process_proposals failed");
+                                            None
+                                        }
+                                    }
                                 } else {
                                     None
                                 };
@@ -459,58 +659,133 @@ pub async fn run_voice_session<F>(
                                     let _ = write.send(WsMessage::Binary(frame.into())).await;
                                 }
                             }
-                            // Op 29: Announce Commit Transition -> process commit + send Op 23 Ready
+                            // Op 29: Announce Commit Transition -> process commit + send Op 23 Ready (or Op 31 on error)
                             29 => {
                                 if body.len() < 2 {
                                     continue;
                                 }
                                 let tid = u16::from_be_bytes([body[0], body[1]]);
                                 let commit = &body[2..];
-                                let ok = if let Ok(mut guard) = dave.lock()
-                                    && let Some(ref mut sess) = *guard
-                                {
-                                    if sess.process_commit(commit).is_ok() {
-                                        let _ = sess.prepare_transition(tid, davey::DAVE_PROTOCOL_VERSION);
-                                        true
+                                let (should_ack, invalid_commit, immediate_active) =
+                                    if let Ok(mut ctrl) = dave.lock() {
+                                        let target_ver = ctrl
+                                            .pending_transitions
+                                            .get(&tid)
+                                            .copied()
+                                            .unwrap_or_else(|| ctrl.protocol_version.max(1));
+                                        let res = ctrl
+                                            .session
+                                            .as_mut()
+                                            .map(|sess| sess.process_commit(commit));
+                                        match res {
+                                            Some(Ok(true)) => {
+                                                if let Some(ref mut sess) = ctrl.session {
+                                                    let _ = sess.prepare_transition(tid, target_ver);
+                                                }
+                                                ctrl.pending_transitions.insert(tid, target_ver);
+                                                if tid == 0 {
+                                                    ctrl.pending_transitions.remove(&tid);
+                                                    ctrl.protocol_version = target_ver;
+                                                    if let Some(ref mut sess) = ctrl.session {
+                                                        sess.set_passthrough_mode(false, Some(10));
+                                                    }
+                                                    (false, false, Some(ctrl.is_dave_active()))
+                                                } else {
+                                                    (true, false, None)
+                                                }
+                                            }
+                                            Some(Ok(false)) => (false, false, None),
+                                            Some(Err(e)) => {
+                                                tracing::warn!(tid, error = ?e, "DAVE process_commit failed");
+                                                (false, true, None)
+                                            }
+                                            None => (false, false, None),
+                                        }
                                     } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                if ok && tid != 0 {
+                                        (false, false, None)
+                                    };
+                                if let Some(dave_on) = immediate_active {
+                                    emit(NetEvent::VoiceStatus {
+                                        channel_name: ch_name.clone(),
+                                        status: "Đã kết nối thoại".to_string(),
+                                        dave_active: dave_on,
+                                    });
+                                } else if should_ack {
                                     let ready_msg = serde_json::json!({
                                         "op": 23,
                                         "d": { "transition_id": tid }
                                     });
                                     let _ = write.send(WsMessage::Text(ready_msg.to_string().into())).await;
+                                } else if invalid_commit {
+                                    let invalid_msg = serde_json::json!({
+                                        "op": 31,
+                                        "d": { "transition_id": tid }
+                                    });
+                                    let _ = write.send(WsMessage::Text(invalid_msg.to_string().into())).await;
                                 }
                             }
-                            // Op 30: Welcome -> join MLS group + send Op 23 Ready
+                            // Op 30: Welcome -> join MLS group + send Op 23 Ready (or Op 31 on error)
                             30 => {
                                 if body.len() < 2 {
                                     continue;
                                 }
                                 let tid = u16::from_be_bytes([body[0], body[1]]);
                                 let welcome = &body[2..];
-                                let ok = if let Ok(mut guard) = dave.lock()
-                                    && let Some(ref mut sess) = *guard
-                                {
-                                    if sess.process_welcome(welcome, None).is_ok() {
-                                        let _ = sess.prepare_transition(tid, davey::DAVE_PROTOCOL_VERSION);
-                                        true
+                                let (should_ack, invalid_welcome, immediate_active) =
+                                    if let Ok(mut ctrl) = dave.lock() {
+                                        let target_ver = ctrl
+                                            .pending_transitions
+                                            .get(&tid)
+                                            .copied()
+                                            .unwrap_or_else(|| ctrl.protocol_version.max(1));
+                                        let res = ctrl
+                                            .session
+                                            .as_mut()
+                                            .map(|sess| sess.process_welcome(welcome, None));
+                                        match res {
+                                            Some(Ok(())) => {
+                                                if let Some(ref mut sess) = ctrl.session {
+                                                    let _ = sess.prepare_transition(tid, target_ver);
+                                                }
+                                                ctrl.pending_transitions.insert(tid, target_ver);
+                                                if tid == 0 {
+                                                    ctrl.pending_transitions.remove(&tid);
+                                                    ctrl.protocol_version = target_ver;
+                                                    if let Some(ref mut sess) = ctrl.session {
+                                                        sess.set_passthrough_mode(false, Some(10));
+                                                    }
+                                                    (false, false, Some(ctrl.is_dave_active()))
+                                                } else {
+                                                    (true, false, None)
+                                                }
+                                            }
+                                            Some(Err(e)) => {
+                                                tracing::warn!(tid, error = ?e, "DAVE process_welcome failed");
+                                                (false, true, None)
+                                            }
+                                            None => (false, false, None),
+                                        }
                                     } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                if ok && tid != 0 {
+                                        (false, false, None)
+                                    };
+                                if let Some(dave_on) = immediate_active {
+                                    emit(NetEvent::VoiceStatus {
+                                        channel_name: ch_name.clone(),
+                                        status: "Đã kết nối thoại".to_string(),
+                                        dave_active: dave_on,
+                                    });
+                                } else if should_ack {
                                     let ready_msg = serde_json::json!({
                                         "op": 23,
                                         "d": { "transition_id": tid }
                                     });
                                     let _ = write.send(WsMessage::Text(ready_msg.to_string().into())).await;
+                                } else if invalid_welcome {
+                                    let invalid_msg = serde_json::json!({
+                                        "op": 31,
+                                        "d": { "transition_id": tid }
+                                    });
+                                    let _ = write.send(WsMessage::Text(invalid_msg.to_string().into())).await;
                                 }
                             }
                             _ => {}
@@ -603,6 +878,86 @@ async fn bind_and_discover_udp(
     Ok((sock, ext_ip, ext_port))
 }
 
+/// Outbound RTP sequence, timestamp, and AEAD nonce counters.
+struct RtpSendState {
+    ssrc: u32,
+    seq: u16,
+    timestamp: u32,
+    nonce_counter: u32,
+}
+
+/// Encrypts and transmits one Opus packet over UDP RTP (`aead_xchacha20_poly1305_rtpsize`).
+async fn send_rtp_opus(
+    sock: &UdpSocket,
+    remote: SocketAddr,
+    cipher: &XChaCha20Poly1305,
+    rtp: &mut RtpSendState,
+    payload_bytes: &[u8],
+) {
+    let mut rtp_hdr = [0u8; 12];
+    rtp_hdr[0] = 0x80;
+    rtp_hdr[1] = 0x78;
+    rtp_hdr[2..4].copy_from_slice(&rtp.seq.to_be_bytes());
+    rtp_hdr[4..8].copy_from_slice(&rtp.timestamp.to_be_bytes());
+    rtp_hdr[8..12].copy_from_slice(&rtp.ssrc.to_be_bytes());
+
+    let mut nonce_bytes = [0u8; 24];
+    let suffix = rtp.nonce_counter.to_be_bytes();
+    nonce_bytes[0..4].copy_from_slice(&suffix);
+    let nonce = XNonce::from(nonce_bytes);
+
+    if let Ok(ciphertext) = cipher.encrypt(
+        &nonce,
+        Payload {
+            msg: payload_bytes,
+            aad: &rtp_hdr,
+        },
+    ) {
+        let mut packet = Vec::with_capacity(12 + ciphertext.len() + 4);
+        packet.extend_from_slice(&rtp_hdr);
+        packet.extend_from_slice(&ciphertext);
+        packet.extend_from_slice(&suffix);
+        let _ = sock.send_to(&packet, remote).await;
+    }
+
+    rtp.seq = rtp.seq.wrapping_add(1);
+    rtp.timestamp = rtp.timestamp.wrapping_add(960);
+    rtp.nonce_counter = rtp.nonce_counter.wrapping_add(1);
+}
+
+/// Strips encrypted RTP header extension body (`X` bit) and trailing RTP padding (`P` bit).
+///
+/// Must run after AEAD decryption and before checking DAVE `[0xFA, 0xFA]` frame markers.
+fn strip_rtp_extension_and_padding(pkt: &[u8], aad_len: usize, plain: &mut Vec<u8>) -> bool {
+    let has_ext = (pkt[0] & 0x10) != 0;
+    let has_pad = (pkt[0] & 0x20) != 0;
+
+    if has_ext {
+        if aad_len < 4 || aad_len > pkt.len() {
+            return false;
+        }
+        let ext_words = u16::from_be_bytes([pkt[aad_len - 2], pkt[aad_len - 1]]) as usize;
+        let ext_bytes = ext_words.saturating_mul(4);
+        if plain.len() <= ext_bytes {
+            return false;
+        }
+        plain.drain(..ext_bytes);
+    }
+
+    if has_pad {
+        let Some(&pad_len) = plain.last() else {
+            return false;
+        };
+        let pad = usize::from(pad_len);
+        if pad == 0 || pad > plain.len() {
+            return false;
+        }
+        plain.truncate(plain.len() - pad);
+    }
+
+    !plain.is_empty()
+}
+
 /// Spawns the bidirectional UDP RTP send/receive tasks using `aead_xchacha20_poly1305_rtpsize`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_media_loops(
@@ -610,9 +965,10 @@ fn spawn_media_loops(
     remote: SocketAddr,
     my_ssrc: u32,
     secret_key: [u8; 32],
+    muted: Arc<AtomicBool>,
     audio: Arc<AudioEngine>,
     mut mic_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    dave: Arc<Mutex<Option<DaveSession>>>,
+    dave: Arc<Mutex<DaveController>>,
     ssrc_to_user: Arc<Mutex<HashMap<u32, u64>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -622,9 +978,14 @@ fn spawn_media_loops(
     let mut stop_tx = shutdown_rx.clone();
     tokio::spawn(async move {
         let cipher = XChaCha20Poly1305::new(&secret_key.into());
-        let mut seq: u16 = 0;
-        let mut timestamp: u32 = 0;
-        let mut nonce_counter: u32 = 1;
+        let mut rtp_state = RtpSendState {
+            ssrc: my_ssrc,
+            seq: 0,
+            timestamp: 0,
+            nonce_counter: 1,
+        };
+        let mut mute_tick = tokio::time::interval(Duration::from_millis(40));
+        let mut was_muted = muted.load(Ordering::Relaxed);
 
         loop {
             tokio::select! {
@@ -633,54 +994,61 @@ fn spawn_media_loops(
                         return;
                     }
                 }
+                _ = mute_tick.tick() => {
+                    let now_muted = muted.load(Ordering::Relaxed);
+                    if now_muted && !was_muted {
+                        // Emit 5 Opus silence frames on mute transition so remote decoders transition cleanly.
+                        for _ in 0..5 {
+                            send_rtp_opus(
+                                &sock_tx,
+                                remote,
+                                &cipher,
+                                &mut rtp_state,
+                                &OPUS_SILENCE_PACKET,
+                            ).await;
+                        }
+                    }
+                    was_muted = now_muted;
+                }
                 maybe_opus = mic_rx.recv() => {
                     let Some(opus_pkt) = maybe_opus else {
                         return;
                     };
+                    if muted.load(Ordering::Relaxed) {
+                        was_muted = true;
+                        continue;
+                    }
+                    was_muted = false;
 
-                    // Apply DAVE E2EE frame encryption when MLS group is established.
-                    let payload_bytes: Vec<u8> = if let Ok(mut guard) = dave_tx.lock()
-                        && let Some(ref mut sess) = *guard
-                        && sess.can_encrypt()
-                    {
-                        match sess.encrypt_opus(&opus_pkt) {
-                            Ok(enc) => enc.into_owned(),
-                            Err(_) => opus_pkt,
+                    // Encrypt with DAVE only when protocol_version > 0 and MLS key ratchet is active.
+                    let payload_bytes: Option<Vec<u8>> = if let Ok(mut ctrl) = dave_tx.lock() {
+                        if ctrl.protocol_version > 0 {
+                            if let Some(ref mut sess) = ctrl.session
+                                && sess.can_encrypt()
+                            {
+                                sess.encrypt_opus(&opus_pkt).ok().map(|c| c.into_owned())
+                            } else {
+                                // During initial DAVE transition before MLS completes, allow passthrough if protocol_version > 0
+                                Some(opus_pkt)
+                            }
+                        } else {
+                            Some(opus_pkt)
                         }
                     } else {
-                        opus_pkt
+                        None
                     };
 
-                    // Build 12-byte RTP header (Version=2, PayloadType=120 Opus).
-                    let mut rtp_hdr = [0u8; 12];
-                    rtp_hdr[0] = 0x80;
-                    rtp_hdr[1] = 0x78;
-                    rtp_hdr[2..4].copy_from_slice(&seq.to_be_bytes());
-                    rtp_hdr[4..8].copy_from_slice(&timestamp.to_be_bytes());
-                    rtp_hdr[8..12].copy_from_slice(&my_ssrc.to_be_bytes());
+                    let Some(bytes) = payload_bytes else {
+                        continue;
+                    };
 
-                    let mut nonce_bytes = [0u8; 24];
-                    let suffix = nonce_counter.to_be_bytes();
-                    nonce_bytes[0..4].copy_from_slice(&suffix);
-                    let nonce = XNonce::from(nonce_bytes);
-
-                    if let Ok(ciphertext) = cipher.encrypt(
-                        &nonce,
-                        Payload {
-                            msg: &payload_bytes,
-                            aad: &rtp_hdr,
-                        },
-                    ) {
-                        let mut packet = Vec::with_capacity(12 + ciphertext.len() + 4);
-                        packet.extend_from_slice(&rtp_hdr);
-                        packet.extend_from_slice(&ciphertext);
-                        packet.extend_from_slice(&suffix);
-                        let _ = sock_tx.send_to(&packet, remote).await;
-                    }
-
-                    seq = seq.wrapping_add(1);
-                    timestamp = timestamp.wrapping_add(960);
-                    nonce_counter = nonce_counter.wrapping_add(1);
+                    send_rtp_opus(
+                        &sock_tx,
+                        remote,
+                        &cipher,
+                        &mut rtp_state,
+                        &bytes,
+                    ).await;
                 }
             }
         }
@@ -706,7 +1074,10 @@ fn spawn_media_loops(
                         continue;
                     }
                     let pkt = &buf[..n];
-                    // Ignore RTCP packets (payload types 200..=204).
+                    // Validate RTP version 2 and ignore RTCP packets (payload types 200..=204).
+                    if (pkt[0] >> 6) != 2 {
+                        continue;
+                    }
                     let pt = pkt[1] & 0x7F;
                     if (200..=204).contains(&pt) {
                         continue;
@@ -714,6 +1085,7 @@ fn spawn_media_loops(
 
                     let csrc_count = (pkt[0] & 0x0F) as usize;
                     let has_ext = (pkt[0] & 0x10) != 0;
+                    let rtp_seq = u16::from_be_bytes([pkt[2], pkt[3]]);
                     let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
 
                     // In aead_xchacha20_poly1305_rtpsize, AAD covers fixed header + CSRC + 4-byte ext header.
@@ -732,32 +1104,38 @@ fn spawn_media_loops(
                         continue;
                     };
 
-                    // Strip encrypted RTP extension body (4 * ext_words bytes) if X bit is set.
-                    if has_ext {
-                        let ext_words = u16::from_be_bytes([pkt[aad_len - 2], pkt[aad_len - 1]]) as usize;
-                        let ext_bytes = ext_words * 4;
-                        if plain.len() <= ext_bytes {
-                            continue;
-                        }
-                        plain.drain(..ext_bytes);
+                    if !strip_rtp_extension_and_padding(pkt, aad_len, &mut plain) {
+                        continue;
                     }
 
-                    // Decrypt DAVE E2EE media frame when active for this participant.
-                    let opus_bytes = if let Ok(mut guard) = dave.lock()
-                        && let Some(ref mut sess) = *guard
-                        && sess.is_ready()
-                    {
-                        let maybe_uid = ssrc_to_user.lock().ok().and_then(|m| m.get(&ssrc).copied());
-                        if let Some(uid) = maybe_uid {
-                            sess.decrypt(uid, MediaType::AUDIO, &plain).unwrap_or(plain)
+                    if plain == OPUS_SILENCE_PACKET {
+                        audio.push_incoming_opus_seq(ssrc, Some(rtp_seq), &plain);
+                        continue;
+                    }
+
+                    // Never pass undecryptable DAVE ciphertext into OpusDecoder (would produce static).
+                    let has_dave_marker = plain.ends_with(&DAVE_MARKER_BYTES);
+                    let maybe_uid = ssrc_to_user.lock().ok().and_then(|m| m.get(&ssrc).copied());
+                    let opus_bytes = if let Ok(mut ctrl) = dave.lock() {
+                        if ctrl.protocol_version > 0 || has_dave_marker {
+                            if let (Some(sess), Some(uid)) = (ctrl.session.as_mut(), maybe_uid) {
+                                match sess.decrypt(uid, MediaType::AUDIO, &plain) {
+                                    Ok(dec) => dec,
+                                    Err(_) => continue,
+                                }
+                            } else if !has_dave_marker && ctrl.protocol_version == 0 {
+                                plain
+                            } else {
+                                continue;
+                            }
                         } else {
                             plain
                         }
                     } else {
-                        plain
+                        continue;
                     };
 
-                    audio.push_incoming_opus(ssrc, &opus_bytes);
+                    audio.push_incoming_opus_seq(ssrc, Some(rtp_seq), &opus_bytes);
                 }
             }
         }

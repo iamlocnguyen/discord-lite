@@ -2,7 +2,9 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Vec2};
 
 use crate::models::{NetCommand, avatar_color_rgb};
 
-use super::theme::{BG_CHAT, BG_DIVIDER, BG_RAIL, BLURPLE, draw_mention_badge};
+use super::theme::{
+    BG_CHAT, BG_DIVIDER, BG_RAIL, BLURPLE, DiscordIcon, draw_mention_badge, paint_icon,
+};
 use super::{ActiveView, DiscordLiteApp};
 
 struct ClickedGuild {
@@ -34,7 +36,7 @@ impl DiscordLiteApp {
                         ctx,
                         ui,
                         "rail_home",
-                        "DM",
+                        None,
                         "Tin nhắn trực tiếp & Bạn bè",
                         dm_active,
                         dm_unread,
@@ -94,7 +96,7 @@ impl DiscordLiteApp {
                                     ctx,
                                     ui,
                                     &g.id,
-                                    &g.initials,
+                                    Some(&g.initials),
                                     &tip,
                                     is_active,
                                     guild_unread,
@@ -188,7 +190,7 @@ fn draw_rail_badge(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
     salt: &str,
-    label: &str,
+    label: Option<&str>,
     tooltip: &str,
     active: bool,
     unread: bool,
@@ -236,14 +238,19 @@ fn draw_rail_badge(
     };
     painter.rect_filled(icon_rect, CornerRadius::same(radius.round() as u8), fill);
 
-    let font_sz = if label.chars().count() >= 3 { 13.0 } else { 15.0 };
-    painter.text(
-        icon_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(font_sz),
-        Color32::WHITE,
-    );
+    if let Some(txt) = label {
+        let font_sz = if txt.chars().count() >= 3 { 13.0 } else { 15.0 };
+        painter.text(
+            icon_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            txt,
+            FontId::proportional(font_sz),
+            Color32::WHITE,
+        );
+    } else {
+        let logo_rect = Rect::from_center_size(icon_rect.center(), Vec2::splat(26.0));
+        paint_icon(&painter, logo_rect, DiscordIcon::Logo, Color32::WHITE, 1.5);
+    }
 
     if mentions > 0 {
         let badge_center = icon_rect.right_bottom() - Vec2::new(7.0, 7.0);
@@ -251,5 +258,6 @@ fn draw_rail_badge(
         draw_mention_badge(&painter, badge_center, mentions);
     }
 
-    resp.on_hover_text(tooltip)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
 }

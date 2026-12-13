@@ -2,7 +2,9 @@ use eframe::egui::{self, CornerRadius, RichText, Vec2};
 
 use crate::models::{NetCommand, PresenceStatus};
 
-use super::theme::{BG_HOVER, BG_SIDEBAR, TEXT_MUTED, TEXT_PRIMARY, draw_avatar_circle};
+use super::theme::{
+    BG_HOVER, BG_SIDEBAR, TEXT_MUTED, TEXT_PRIMARY, clickable_row_child, draw_avatar_circle,
+};
 use super::{ActiveView, DiscordLiteApp};
 
 impl DiscordLiteApp {
@@ -65,6 +67,7 @@ impl DiscordLiteApp {
                                 Vec2::new(ui.available_width(), row_h),
                                 egui::Sense::click(),
                             );
+                            let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             if row_resp.hovered() {
                                 ui.painter().rect_filled(
                                     row_rect,
@@ -73,11 +76,8 @@ impl DiscordLiteApp {
                                 );
                             }
 
-                            let mut row_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(row_rect.shrink2(Vec2::new(6.0, 5.0)))
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            );
+                            let mut row_ui =
+                                clickable_row_child(ui, row_rect.shrink2(Vec2::new(6.0, 5.0)));
                             draw_avatar_circle(
                                 &mut row_ui,
                                 &m.user_id,
@@ -100,14 +100,16 @@ impl DiscordLiteApp {
                                     egui::Label::new(
                                         RichText::new(&m.username).size(13.5).color(name_color),
                                     )
-                                    .truncate(),
+                                    .truncate()
+                                    .selectable(false),
                                 );
                                 if let Some(ref cs) = m.custom_status {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(cs).size(10.5).color(TEXT_MUTED),
                                         )
-                                        .truncate(),
+                                        .truncate()
+                                        .selectable(false),
                                     );
                                 }
                             });

@@ -8,9 +8,9 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::models::{
-    AttachmentInfo, ChannelReadState, ChannelSummary, ChatMessage, EmbedSummary, EmojiKey,
-    FriendInfo, GatewayVoiceSignal, GuildMuteSettings, GuildRole, GuildSummary, MemberInfo,
-    MessagePatch, MessageReaction, MessageReplyPreview, NetEvent, PresenceStatus,
+    AttachmentInfo, ChannelReadState, ChannelSummary, ChatMessage, DmCallInfo, EmbedSummary,
+    EmojiKey, FriendInfo, GatewayVoiceSignal, GuildMuteSettings, GuildRole, GuildSummary,
+    MemberInfo, MessagePatch, MessageReaction, MessageReplyPreview, NetEvent, PresenceStatus,
     RelationshipType, TypingNotice, VoiceParticipant, format_full_time, format_short_time,
     guild_initials, sanitize_filename,
 };
@@ -629,6 +629,67 @@ fn handle_dispatch<F, V>(
                         .get("endpoint")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
+                });
+            }
+        }
+        "CALL_CREATE" | "CALL_UPDATE" => {
+            if let Some(channel_id) = d.get("channel_id").and_then(Value::as_str) {
+                let message_id = d
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let ringing_user_ids = d
+                    .get("ringing")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut participant_ids = Vec::new();
+                if let Some(vs_arr) = d.get("voice_states").and_then(Value::as_array) {
+                    for vs in vs_arr {
+                        if let Some(uid) = vs.get("user_id").and_then(Value::as_str) {
+                            participant_ids.push(uid.to_string());
+                            let ch_opt = vs
+                                .get("channel_id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                                .or_else(|| Some(channel_id.to_string()));
+                            let uname = user_names
+                                .get(uid)
+                                .cloned()
+                                .unwrap_or_else(|| format!("User {}", &uid[..uid.len().min(6)]));
+                            emit(NetEvent::VoiceStateChanged {
+                                user_id: uid.to_string(),
+                                username: uname,
+                                guild_id: None,
+                                channel_id: ch_opt,
+                                self_mute: vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
+                                self_deaf: vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
+                            });
+                        }
+                    }
+                }
+                emit(NetEvent::DmCallUpdated(DmCallInfo {
+                    channel_id: channel_id.to_string(),
+                    message_id,
+                    ringing_user_ids,
+                    participant_ids,
+                }));
+            }
+        }
+        "CALL_DELETE" => {
+            if let Some(channel_id) = d.get("channel_id").and_then(Value::as_str) {
+                let message_id = d
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                emit(NetEvent::DmCallDeleted {
+                    channel_id: channel_id.to_string(),
+                    message_id,
                 });
             }
         }

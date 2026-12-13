@@ -2,20 +2,26 @@ use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Vec2};
 
-use crate::markdown::{MarkdownRenderCtx, MdNode, parse_markdown, render_markdown};
+use crate::markdown::{
+    MarkdownClickAction, MarkdownRenderCtx, MdNode, parse_markdown, render_markdown,
+};
 use crate::models::{
-    ChatMessage, EmojiKey, GuildSummary, MemberInfo, NetCommand, PresenceStatus, RelationshipAction,
-    RelationshipType, format_bytes, highest_role_color, parse_snowflake_u64,
+    ChatMessage, EmojiKey, GuildSummary, MAX_MESSAGE_LEN, MemberInfo, NetCommand, PresenceStatus,
+    RelationshipAction, RelationshipType, format_bytes, highest_role_color, parse_snowflake_u64,
     snowflake_local_parts,
 };
 use crate::win_shell::open_safe_url;
 
 use super::theme::{
-    BG_ACTIVE, BG_CHAT, BG_DOCK, BG_DIVIDER, BG_HOVER, BG_RAIL, BG_SIDEBAR, BG_SURFACE, BLURPLE,
-    TEXT_BODY, TEXT_ERROR, TEXT_LINK, TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS, TEXT_WARNING,
-    draw_avatar_circle, rgb_u32_to_color32,
+    BG_ACTIVE, BG_CALL_STAGE, BG_CHAT, BG_CHAT_HOVER, BG_DOCK, BG_DIVIDER, BG_HOVER, BG_RAIL,
+    BG_SEARCH, BG_SIDEBAR, BG_SURFACE, BLURPLE, DiscordIcon, REACTION_ACTIVE_BG, TEXT_BODY,
+    TEXT_ERROR, TEXT_LINK, TEXT_MUTED, TEXT_MUTED_DIM, TEXT_PRIMARY, TEXT_SUCCESS, TEXT_WARNING,
+    draw_avatar_circle, draw_avatar_circle_speaking, icon_button, paint_icon, rgb_u32_to_color32,
 };
-use super::{ActiveView, ChatRowAction, DiscordLiteApp, FriendsTab, QUICK_EMOJIS, RightDrawer};
+use super::{
+    ActiveView, ChatRowAction, DiscordLiteApp, FriendsTab, PendingSendBackup, QUICK_EMOJIS,
+    RightDrawer,
+};
 
 enum ChatRow {
     DateDivider { label: String },
@@ -51,8 +57,16 @@ impl DiscordLiteApp {
                 // 1. 48px Chat / Friends Header
                 self.render_chat_header(ui);
 
-                // Dismissible error banner
+                // Dismissible error banner (with safe draft recovery / copy actions if a send failed)
                 if let Some(ref err) = self.last_error.clone() {
+                    let backup_preview = self
+                        .failed_send_backup
+                        .as_ref()
+                        .map(|b| b.content.clone());
+                    let mut do_restore = false;
+                    let mut do_copy: Option<String> = None;
+                    let mut do_dismiss = false;
+
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(242, 63, 66, 36))
                         .inner_margin(egui::Margin::symmetric(14, 6))
@@ -63,13 +77,44 @@ impl DiscordLiteApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui.small_button("✕").clicked() {
-                                            self.last_error = None;
+                                            do_dismiss = true;
+                                        }
+                                        if let Some(ref txt) = backup_preview {
+                                            if ui
+                                                .small_button("📋 Chép")
+                                                .on_hover_text("Chép lại nội dung tin nhắn bị lỗi")
+                                                .clicked()
+                                            {
+                                                do_copy = Some(txt.clone());
+                                            }
+                                            if ui
+                                                .small_button("↩ Khôi phục vào ô nhập")
+                                                .on_hover_text(
+                                                    "Khôi phục nội dung gửi lỗi vào ô soạn thảo",
+                                                )
+                                                .clicked()
+                                            {
+                                                do_restore = true;
+                                            }
                                         }
                                     },
                                 );
                             });
                         });
+
+                    if let Some(txt) = do_copy {
+                        ctx.copy_text(txt);
+                    }
+                    if do_restore {
+                        self.restore_failed_send_backup();
+                    } else if do_dismiss {
+                        self.last_error = None;
+                        self.failed_send_backup = None;
+                    }
                 }
+
+                // Incoming DM / group call banner (visible across tabs so user never misses a ring)
+                self.render_incoming_dm_call_banner(ui);
 
                 // 2. DM Home / Friends view
                 if self.active_view == ActiveView::DirectMessages && self.dm_home_active {
@@ -77,12 +122,15 @@ impl DiscordLiteApp {
                     return;
                 }
 
+                // Active DM call stage / participant strip under the DM header
+                self.render_active_dm_call_bar(ui);
+
                 // 3. Main Chat Stream + Composer
                 egui::Frame::NONE
                     .fill(BG_CHAT)
                     .inner_margin(egui::Margin::symmetric(12, 4))
                     .show(ui, |ui| {
-                        let mut bottom_reserve = 78.0;
+                        let mut bottom_reserve = 82.0;
                         if !matches!(self.composer_mode, super::ComposerMode::Normal) {
                             bottom_reserve += 32.0;
                         }
@@ -95,11 +143,349 @@ impl DiscordLiteApp {
                         let scroll_height = (ui.available_height() - bottom_reserve).max(90.0);
 
                         self.render_messages_scroll(ctx, ui, scroll_height);
-                        self.render_typing_bar(ui);
                         self.render_composer(ctx, ui);
-                        ui.add_space(6.0);
+                        self.render_typing_bar(ctx, ui);
                     });
             });
+    }
+
+    /// Resolves a user ID to a human-readable display name across friends, DM titles, and cached members.
+    fn resolve_user_display_name(&self, uid: &str) -> String {
+        if uid == self.self_user_id && !self.username.is_empty() {
+            return self.username.clone();
+        }
+        if let Some(f) = self.friends.iter().find(|f| f.user_id == uid) {
+            return f.username.clone();
+        }
+        for members in self.members_by_guild.values() {
+            if let Some(m) = members.iter().find(|m| m.user_id == uid) {
+                return m.username.clone();
+            }
+        }
+        for list in self.voice_participants.values() {
+            if let Some(p) = list.iter().find(|p| p.user_id == uid) {
+                return p.username.clone();
+            }
+        }
+        format!("Người dùng {}", &uid[..uid.len().min(6)])
+    }
+
+    /// Renders a dismissible Answer / Decline banner when another user is ringing a DM call.
+    fn render_incoming_dm_call_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(call) = self.active_incoming_dm_call().cloned() else {
+            return;
+        };
+        let dm_name = self
+            .dms
+            .iter()
+            .find(|c| c.id == call.channel_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Cuộc gọi DM".to_string());
+        let caller_hint = call
+            .participant_ids
+            .iter()
+            .find(|uid| *uid != &self.self_user_id)
+            .map(|uid| self.resolve_user_display_name(uid))
+            .unwrap_or_else(|| dm_name.clone());
+
+        let mut answer_clicked = false;
+        let mut decline_clicked = false;
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(35, 165, 89, 44))
+            .stroke(egui::Stroke::new(1.0, TEXT_SUCCESS))
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("📞 Cuộc gọi đến từ {caller_hint}"))
+                            .size(13.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("({dm_name})"))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("✕ Từ chối").size(12.5).color(Color32::WHITE),
+                                )
+                                .fill(TEXT_ERROR)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            decline_clicked = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("📞 Nghe máy").size(12.5).color(Color32::WHITE),
+                                )
+                                .fill(TEXT_SUCCESS)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            answer_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if answer_clicked {
+            self.active_view = ActiveView::DirectMessages;
+            self.dm_home_active = false;
+            self.select_channel(call.channel_id.clone(), dm_name.clone());
+            self.join_voice_channel(None, call.channel_id, dm_name);
+        } else if decline_clicked {
+            self.decline_dm_call(call.channel_id, call.message_id);
+        }
+    }
+
+    /// Renders the live participant stage and quick audio controls under an active DM chat header.
+    fn render_active_dm_call_bar(&mut self, ui: &mut egui::Ui) {
+        if self.active_view != ActiveView::DirectMessages || self.dm_home_active {
+            return;
+        }
+        let Some(cid) = self.selected_channel_id.clone() else {
+            return;
+        };
+        let in_this_call = self.voice_channel_id.as_deref() == Some(cid.as_str());
+        let dm_call = self.dm_calls.get(&cid).cloned();
+        if !in_this_call && dm_call.is_none() {
+            return;
+        }
+
+        // Prefer live VOICE_STATE_UPDATE entries; fall back to CALL_CREATE/UPDATE IDs until synced.
+        let mut participant_list: Vec<(String, String, bool)> = self
+            .voice_participants
+            .get(&cid)
+            .map(|list| {
+                list.iter()
+                    .map(|p| (p.user_id.clone(), p.username.clone(), p.self_mute || p.self_deaf))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if participant_list.is_empty()
+            && let Some(ref call) = dm_call
+        {
+            for uid in &call.participant_ids {
+                participant_list.push((uid.clone(), self.resolve_user_display_name(uid), false));
+            }
+        }
+        if participant_list.is_empty() && in_this_call && !self.self_user_id.is_empty() {
+            participant_list.push((
+                self.self_user_id.clone(),
+                self.username.clone(),
+                self.voice_muted || self.voice_deafened,
+            ));
+        }
+
+        let mut join_clicked = false;
+        let mut mute_clicked = false;
+        let mut deaf_clicked = false;
+        let mut hangup_clicked = false;
+
+        egui::Frame::NONE
+            .fill(BG_CALL_STAGE)
+            .stroke(egui::Stroke::new(1.0, BG_RAIL))
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let stage_w = ui.available_width();
+                ui.set_width(stage_w);
+                ui.vertical_centered(|ui| {
+                    ui.set_width(stage_w);
+                    ui.horizontal(|ui| {
+                        let status_color = if in_this_call { TEXT_SUCCESS } else { TEXT_PRIMARY };
+                        let (sig_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), sig_r, DiscordIcon::Signal, status_color, 1.5);
+                        let status_text = if in_this_call {
+                            if self.voice_status.is_empty() {
+                                "Cuộc gọi thoại DM".to_string()
+                            } else {
+                                self.voice_status.clone()
+                            }
+                        } else {
+                            "Cuộc gọi DM đang diễn ra".to_string()
+                        };
+                        ui.label(
+                            RichText::new(status_text)
+                                .size(12.5)
+                                .strong()
+                                .color(status_color),
+                        );
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let count = participant_list.len().max(1) as f32;
+                        let side_pad = ((ui.available_width() - count * 84.0) * 0.5).max(0.0);
+                        if side_pad > 0.0 {
+                            ui.add_space(side_pad);
+                        }
+                        for (uid, uname, muted) in &participant_list {
+                            let speaking = self.speaking_users.contains(uid);
+                            ui.vertical(|ui| {
+                                ui.set_width(78.0);
+                                ui.vertical_centered(|ui| {
+                                    draw_avatar_circle_speaking(
+                                        ui,
+                                        uid,
+                                        uname,
+                                        56.0,
+                                        None,
+                                        BG_CALL_STAGE,
+                                        speaking,
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(uname).size(12.0).color(TEXT_PRIMARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if *muted {
+                                            let (mr, _) = ui.allocate_exact_size(
+                                                Vec2::splat(12.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            paint_icon(
+                                                ui.painter(),
+                                                mr,
+                                                DiscordIcon::Mic { muted: true },
+                                                TEXT_ERROR,
+                                                1.3,
+                                            );
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if in_this_call {
+                            let total_w = 38.0 * 3.0 + 16.0;
+                            let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                            let mic_bg = if self.voice_muted { TEXT_PRIMARY } else { BG_SURFACE };
+                            let mic_fg = if self.voice_muted { BG_CALL_STAGE } else { TEXT_PRIMARY };
+                            let (m_rect, m_resp) =
+                                ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+                            ui.painter().circle_filled(
+                                m_rect.center(),
+                                19.0,
+                                if m_resp.hovered() && !self.voice_muted { BG_ACTIVE } else { mic_bg },
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(m_rect.center(), Vec2::splat(18.0)),
+                                DiscordIcon::Mic { muted: self.voice_muted },
+                                mic_fg,
+                                1.6,
+                            );
+                            if m_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if self.voice_muted { "Bật micro" } else { "Tắt micro" })
+                                .clicked()
+                            {
+                                mute_clicked = true;
+                            }
+
+                            ui.add_space(8.0);
+                            let deaf_bg = if self.voice_deafened { TEXT_PRIMARY } else { BG_SURFACE };
+                            let deaf_fg = if self.voice_deafened { BG_CALL_STAGE } else { TEXT_PRIMARY };
+                            let (d_rect, d_resp) =
+                                ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+                            ui.painter().circle_filled(
+                                d_rect.center(),
+                                19.0,
+                                if d_resp.hovered() && !self.voice_deafened { BG_ACTIVE } else { deaf_bg },
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(d_rect.center(), Vec2::splat(18.0)),
+                                DiscordIcon::Headphones { deafened: self.voice_deafened },
+                                deaf_fg,
+                                1.6,
+                            );
+                            if d_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if self.voice_deafened { "Bật loa" } else { "Tắt loa" })
+                                .clicked()
+                            {
+                                deaf_clicked = true;
+                            }
+
+                            ui.add_space(8.0);
+                            let (h_rect, h_resp) =
+                                ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::click());
+                            ui.painter().circle_filled(
+                                h_rect.center(),
+                                19.0,
+                                if h_resp.hovered() { Color32::from_rgb(218, 55, 60) } else { TEXT_ERROR },
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(h_rect.center(), Vec2::splat(18.0)),
+                                DiscordIcon::PhoneOff,
+                                Color32::WHITE,
+                                1.7,
+                            );
+                            if h_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Ngắt cuộc gọi")
+                                .clicked()
+                            {
+                                hangup_clicked = true;
+                            }
+                        } else {
+                            let pad = ((ui.available_width() - 126.0) * 0.5).max(0.0);
+                            if pad > 0.0 {
+                                ui.add_space(pad);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Tham gia gọi").size(12.5).strong().color(Color32::WHITE),
+                                    )
+                                    .fill(TEXT_SUCCESS)
+                                    .corner_radius(CornerRadius::same(16))
+                                    .min_size(Vec2::new(126.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                join_clicked = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+        if hangup_clicked {
+            self.worker.send(NetCommand::LeaveVoice);
+        } else if mute_clicked {
+            self.voice_muted = !self.voice_muted;
+            self.worker.send(NetCommand::SetMute(self.voice_muted));
+        } else if deaf_clicked {
+            self.voice_deafened = !self.voice_deafened;
+            self.worker.send(NetCommand::SetDeafen(self.voice_deafened));
+        } else if join_clicked {
+            let cname = self.selected_channel_name.clone();
+            self.join_voice_channel(None, cid, cname);
+        }
     }
 
     fn render_chat_header(&mut self, ui: &mut egui::Ui) {
@@ -123,8 +509,11 @@ impl DiscordLiteApp {
         );
 
         if is_dm_home {
+            let (ic_r, _) = hdr.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+            paint_icon(hdr.painter(), ic_r, DiscordIcon::People, TEXT_MUTED, 1.6);
+            hdr.add_space(4.0);
             hdr.label(
-                RichText::new("👥  Bạn bè")
+                RichText::new("Bạn bè")
                     .size(15.5)
                     .strong()
                     .color(TEXT_PRIMARY),
@@ -155,18 +544,25 @@ impl DiscordLiteApp {
             return;
         }
 
-        // Channel / DM title
-        let title = if self.selected_channel_name.is_empty() {
-            "Chọn một kênh hoặc DM ở bên trái".to_string()
+        // Channel / DM title with crisp vector prefix (# or @)
+        if let Some(clean) = self.selected_channel_name.strip_prefix("# ") {
+            let (ic_r, _) = hdr.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+            paint_icon(hdr.painter(), ic_r, DiscordIcon::ChannelHash, TEXT_MUTED, 1.6);
+            hdr.add_space(4.0);
+            hdr.label(RichText::new(clean).size(15.5).strong().color(TEXT_PRIMARY));
+        } else if let Some(clean) = self.selected_channel_name.strip_prefix("@ ") {
+            let (ic_r, _) = hdr.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+            paint_icon(hdr.painter(), ic_r, DiscordIcon::At, TEXT_MUTED, 1.5);
+            hdr.add_space(4.0);
+            hdr.label(RichText::new(clean).size(15.5).strong().color(TEXT_PRIMARY));
         } else {
-            self.selected_channel_name.clone()
-        };
-        hdr.label(
-            RichText::new(title)
-                .size(15.5)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
+            let title = if self.selected_channel_name.is_empty() {
+                "Chọn một kênh hoặc DM ở bên trái"
+            } else {
+                self.selected_channel_name.as_str()
+            };
+            hdr.label(RichText::new(title).size(15.5).strong().color(TEXT_PRIMARY));
+        }
 
         // Render right-side header controls FIRST so topic fills strictly the remaining middle width!
         let mut clicked_pins = false;
@@ -188,109 +584,132 @@ impl DiscordLiteApp {
         });
 
         hdr.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if selected_cid.is_some() {
-                let search_edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .hint_text("🔍 Tìm kiếm (Enter)")
-                        .desired_width(140.0),
-                );
-                if search_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submitted_search = true;
-                }
+                egui::Frame::NONE
+                    .fill(BG_SEARCH)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.set_width(148.0);
+                        ui.horizontal(|ui| {
+                            let search_edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(RichText::new("Tìm kiếm").color(TEXT_MUTED_DIM))
+                                    .desired_width(116.0),
+                            );
+                            if search_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submitted_search = true;
+                            }
+                            let (sr, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                            paint_icon(ui.painter(), sr, DiscordIcon::Search, TEXT_MUTED, 1.4);
+                        });
+                    });
 
-                if ui
-                    .add(
-                        egui::Button::new("↻")
-                            .fill(Color32::TRANSPARENT)
-                            .frame(false),
-                    )
-                    .on_hover_text("Tải lại tin nhắn")
-                    .clicked()
+                if icon_button(
+                    ui,
+                    DiscordIcon::Refresh,
+                    Vec2::splat(30.0),
+                    15.0,
+                    TEXT_MUTED,
+                    BG_HOVER,
+                    None,
+                    "Tải lại tin nhắn",
+                )
+                .clicked()
                 {
                     clicked_reload = true;
                 }
 
                 let inbox_active = self.right_drawer == RightDrawer::MentionsInbox;
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("📥").color(if inbox_active {
-                            TEXT_PRIMARY
-                        } else {
-                            TEXT_MUTED
-                        }))
-                        .frame(false),
-                    )
-                    .on_hover_text("Hộp thư @Mentions")
-                    .clicked()
+                if icon_button(
+                    ui,
+                    DiscordIcon::Inbox,
+                    Vec2::splat(30.0),
+                    16.0,
+                    if inbox_active { TEXT_PRIMARY } else { TEXT_MUTED },
+                    BG_HOVER,
+                    inbox_active.then_some(BG_ACTIVE),
+                    "Hộp thư @Mentions",
+                )
+                .clicked()
                 {
                     clicked_inbox = true;
                 }
 
                 if matches!(self.active_view, ActiveView::Guild(_))
-                    && ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("👥").color(if self.show_members_panel {
-                                    TEXT_PRIMARY
-                                } else {
-                                    TEXT_MUTED
-                                }),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("Ẩn/Hiện danh sách thành viên")
-                        .clicked()
+                    && icon_button(
+                        ui,
+                        DiscordIcon::Members,
+                        Vec2::splat(30.0),
+                        17.0,
+                        if self.show_members_panel {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        },
+                        BG_HOVER,
+                        self.show_members_panel.then_some(BG_ACTIVE),
+                        "Ẩn/Hiện danh sách thành viên",
+                    )
+                    .clicked()
                 {
                     clicked_members = true;
                 }
 
                 if first_child_thread.is_some() {
                     let th_active = matches!(self.right_drawer, RightDrawer::Thread(_));
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("🧵").color(if th_active {
-                                TEXT_PRIMARY
-                            } else {
-                                TEXT_MUTED
-                            }))
-                            .frame(false),
-                        )
-                        .on_hover_text("Mở Thread đang hoạt động")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        DiscordIcon::Thread,
+                        Vec2::splat(30.0),
+                        16.0,
+                        if th_active { TEXT_PRIMARY } else { TEXT_MUTED },
+                        BG_HOVER,
+                        th_active.then_some(BG_ACTIVE),
+                        "Mở Thread đang hoạt động",
+                    )
+                    .clicked()
                     {
                         clicked_threads = true;
                     }
                 }
 
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("📌").color(if self.right_drawer == RightDrawer::Pins {
-                                TEXT_PRIMARY
-                            } else {
-                                TEXT_MUTED
-                            }),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("Tin nhắn đã ghim")
-                    .clicked()
+                let pins_active = self.right_drawer == RightDrawer::Pins;
+                if icon_button(
+                    ui,
+                    DiscordIcon::Pin,
+                    Vec2::splat(30.0),
+                    16.0,
+                    if pins_active { TEXT_PRIMARY } else { TEXT_MUTED },
+                    BG_HOVER,
+                    pins_active.then_some(BG_ACTIVE),
+                    "Tin nhắn đã ghim",
+                )
+                .clicked()
                 {
                     clicked_pins = true;
                 }
 
-                if self.active_view == ActiveView::DirectMessages
-                    && ui
-                        .add(
-                            egui::Button::new(RichText::new("📞 Gọi").size(12.0).color(Color32::WHITE))
-                                .fill(TEXT_SUCCESS)
-                                .corner_radius(CornerRadius::same(4))
-                                .small(),
-                        )
-                        .on_hover_text("Gọi thoại trong DM")
-                        .clicked()
-                {
-                    clicked_call = true;
+                if self.active_view == ActiveView::DirectMessages {
+                    let in_dm_call = self.selected_channel_id.is_some()
+                        && self.voice_channel_id == self.selected_channel_id;
+                    if icon_button(
+                        ui,
+                        if in_dm_call { DiscordIcon::PhoneOff } else { DiscordIcon::Phone },
+                        Vec2::splat(30.0),
+                        16.0,
+                        if in_dm_call { TEXT_ERROR } else { TEXT_MUTED },
+                        BG_HOVER,
+                        in_dm_call.then_some(Color32::from_rgba_unmultiplied(242, 63, 66, 36)),
+                        if in_dm_call { "Ngắt cuộc gọi DM" } else { "Bắt đầu gọi thoại DM" },
+                    )
+                    .clicked()
+                    {
+                        clicked_call = true;
+                    }
                 }
             }
 
@@ -309,8 +728,10 @@ impl DiscordLiteApp {
                                     RichText::new(&topic).size(12.5).color(TEXT_MUTED),
                                 )
                                 .truncate()
+                                .selectable(false)
                                 .sense(egui::Sense::click()),
                             )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Bấm để xem toàn bộ chủ đề kênh");
                         if resp.clicked() {
                             self.topic_modal_open = true;
@@ -365,11 +786,12 @@ impl DiscordLiteApp {
                 }
             }
             if clicked_call {
-                self.worker.send(NetCommand::JoinVoice {
-                    guild_id: None,
-                    channel_id: cid,
-                    channel_name: self.selected_channel_name.clone(),
-                });
+                if self.voice_channel_id.as_deref() == Some(cid.as_str()) {
+                    self.worker.send(NetCommand::LeaveVoice);
+                } else {
+                    let cname = self.selected_channel_name.clone();
+                    self.join_voice_channel(None, cid, cname);
+                }
             }
         }
     }
@@ -444,7 +866,7 @@ impl DiscordLiteApp {
                 ui.add_space(10.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.friends_filter)
-                        .hint_text("🔍 Tìm kiếm trong danh sách bạn bè...")
+                        .hint_text("Tìm kiếm trong danh sách bạn bè...")
                         .desired_width(ui.available_width().min(480.0)),
                 );
                 ui.add_space(10.0);
@@ -687,9 +1109,12 @@ impl DiscordLiteApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let (pr, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), pr, DiscordIcon::Pin, TEXT_PRIMARY, 1.5);
                     ui.label(
-                        RichText::new("📌 Tin nhắn đã ghim")
+                        RichText::new("Tin nhắn đã ghim")
                             .size(14.5)
                             .strong()
                             .color(TEXT_PRIMARY),
@@ -776,11 +1201,14 @@ impl DiscordLiteApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let (sr, _) = ui.allocate_exact_size(Vec2::splat(15.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), sr, DiscordIcon::Search, TEXT_PRIMARY, 1.5);
                     let hdr_txt = if self.search_active_query.is_empty() {
-                        format!("🔍 Kết quả ({})", self.search_total)
+                        format!("Kết quả ({})", self.search_total)
                     } else {
-                        format!("🔍 \"{}\" ({})", self.search_active_query, self.search_total)
+                        format!(" \"{}\" ({})", self.search_active_query, self.search_total)
                     };
                     ui.label(
                         RichText::new(hdr_txt)
@@ -872,6 +1300,7 @@ impl DiscordLiteApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_max_width(ui.available_width());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -879,9 +1308,12 @@ impl DiscordLiteApp {
                             self.right_drawer = RightDrawer::None;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (tr, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                            paint_icon(ui.painter(), tr, DiscordIcon::Thread, TEXT_PRIMARY, 1.5);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("🧵 {thread_name}"))
+                                    RichText::new(&thread_name)
                                         .size(14.5)
                                         .strong()
                                         .color(TEXT_PRIMARY),
@@ -955,15 +1387,37 @@ impl DiscordLiteApp {
                 self.apply_message_row_actions(ctx, thread_id, actions);
 
                 ui.add_space(6.0);
+                let char_count = self.thread_draft.chars().count();
+                let over_limit = char_count > MAX_MESSAGE_LEN;
+                let can = !self.thread_draft.trim().is_empty() && !over_limit;
+                let thread_edit_id = ui.make_persistent_id(("thread_composer_edit", thread_id));
+                let thread_focused = ctx.memory(|m| m.has_focus(thread_edit_id));
+                let enter_hit = super::composer::update_ime_and_consume_enter(
+                    ctx,
+                    &mut self.thread_ime_composing,
+                    thread_focused,
+                );
+
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.thread_draft)
-                            .hint_text(format!("Nhắn vào #{thread_name}..."))
-                            .desired_width(ui.available_width() - 52.0),
-                    );
-                    let enter_hit =
-                        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let can = !self.thread_draft.trim().is_empty();
+                    let edit_width = (ui.available_width() - 60.0).max(80.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("thread_composer_scroll", thread_id))
+                        .max_height(88.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.thread_draft)
+                                    .id(thread_edit_id)
+                                    .desired_rows(2)
+                                    .return_key(Some(egui::KeyboardShortcut::new(
+                                        egui::Modifiers::SHIFT,
+                                        egui::Key::Enter,
+                                    )))
+                                    .hint_text(format!(
+                                        "Nhắn vào #{thread_name}... (Enter gửi, Shift+Enter xuống dòng)"
+                                    ))
+                                    .desired_width(edit_width),
+                            );
+                        });
                     if ui
                         .add_enabled(
                             can,
@@ -976,17 +1430,42 @@ impl DiscordLiteApp {
                         send_thread_msg = true;
                     }
                 });
+                if char_count > 1500 || over_limit {
+                    let counter_color = if over_limit { TEXT_ERROR } else { TEXT_MUTED };
+                    ui.label(
+                        RichText::new(format!("{char_count}/{MAX_MESSAGE_LEN}"))
+                            .size(11.0)
+                            .color(counter_color),
+                    );
+                }
             });
 
         if send_thread_msg {
             let content = self.thread_draft.trim().to_string();
-            if !content.is_empty() {
-                self.thread_draft.clear();
+            if !content.is_empty() && content.chars().count() <= MAX_MESSAGE_LEN {
+                let raw_draft = std::mem::take(&mut self.thread_draft);
+                let op_id = self.alloc_op_id();
+                self.pending_sends.insert(
+                    op_id,
+                    PendingSendBackup {
+                        op_id,
+                        channel_id: thread_id.to_string(),
+                        content: raw_draft,
+                        mode: super::ComposerMode::Normal,
+                        attachment_paths: Vec::new(),
+                        draft_revision: 0,
+                        is_thread: true,
+                    },
+                );
                 self.worker.send(NetCommand::SendMessage {
+                    op_id,
                     channel_id: thread_id.to_string(),
                     content,
                     reply_to_message_id: None,
                     attachment_paths: Vec::new(),
+                });
+                ctx.memory_mut(|m| {
+                    m.request_focus(ui.make_persistent_id(("thread_composer_edit", thread_id)))
                 });
             }
         }
@@ -1058,9 +1537,12 @@ impl DiscordLiteApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    paint_icon(ui.painter(), ir, DiscordIcon::Inbox, TEXT_PRIMARY, 1.5);
                     ui.label(
-                        RichText::new(format!("📥 Hộp thư @Mentions ({})", hits.len()))
+                        RichText::new(format!("Hộp thư @Mentions ({})", hits.len()))
                             .size(14.5)
                             .strong()
                             .color(TEXT_PRIMARY),
@@ -1354,7 +1836,7 @@ impl DiscordLiteApp {
                                 egui::Shape::rect_filled(
                                     row_rect,
                                     CornerRadius::same(4),
-                                    BG_HOVER,
+                                    BG_CHAT_HOVER,
                                 ),
                             );
                         }
@@ -1477,12 +1959,13 @@ impl DiscordLiteApp {
 
             // Floating Hover Action Toolbar drawn via ui.new_child inside ScrollArea (no flicker, auto-clipped)
             if let Some(hc) = hovered_candidate {
-                let tb_w = if hc.is_mine && !hc.is_system {
-                    236.0
-                } else {
-                    192.0
-                };
-                let tb_h = 30.0;
+                let extra_edit = if hc.is_mine && !hc.is_system { 1 } else { 0 };
+                let extra_thread = if !hc.is_system && active_guild_id.is_some() { 1 } else { 0 };
+                let extra_pin = if !hc.is_system { 1 } else { 0 };
+                let extra_del = if hc.is_mine { 1 } else { 0 };
+                let icon_btn_cnt = 2 + extra_edit + extra_thread + extra_pin + extra_del;
+                let tb_w = 58.0 + (icon_btn_cnt as f32) * 30.0 + 14.0;
+                let tb_h = 34.0;
                 let tb_top = (hc.rect.top() - 12.0).max(ui.clip_rect().top() + 2.0);
                 let tb_rect = Rect::from_min_size(
                     Pos2::new((hc.rect.right() - tb_w - 10.0).max(hc.rect.left()), tb_top),
@@ -1494,16 +1977,27 @@ impl DiscordLiteApp {
                         .id_salt(("hover_tb", &hc.id)),
                 );
                 egui::Frame::NONE
-                    .fill(BG_SIDEBAR)
+                    .fill(BG_CHAT)
                     .stroke(egui::Stroke::new(1.0, BG_RAIL))
+                    .shadow(egui::Shadow {
+                        offset: [0, 2],
+                        blur: 8,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(6, 3))
                     .show(&mut child, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
+                            let btn_sz = Vec2::new(28.0, 28.0);
                             for quick in ["👍", "❤️"] {
                                 if ui
-                                    .add(egui::Button::new(quick).frame(false).small())
+                                    .add(
+                                        egui::Button::new(quick)
+                                            .frame(false)
+                                            .min_size(btn_sz),
+                                    )
                                     .on_hover_text("Thả nhanh")
                                     .clicked()
                                 {
@@ -1514,19 +2008,33 @@ impl DiscordLiteApp {
                                     });
                                 }
                             }
-                            if ui
-                                .add(egui::Button::new("😊+").frame(false).small())
-                                .on_hover_text("Chọn biểu cảm")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                DiscordIcon::Smile,
+                                btn_sz,
+                                15.0,
+                                TEXT_MUTED,
+                                BG_HOVER,
+                                None,
+                                "Chọn biểu cảm",
+                            )
+                            .clicked()
                             {
                                 actions.push(ChatRowAction::OpenReactionPicker {
                                     message_id: hc.id.clone(),
                                 });
                             }
-                            if ui
-                                .add(egui::Button::new("↩").frame(false).small())
-                                .on_hover_text("Trả lời")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                DiscordIcon::Reply,
+                                btn_sz,
+                                15.0,
+                                TEXT_MUTED,
+                                BG_HOVER,
+                                None,
+                                "Trả lời",
+                            )
+                            .clicked()
                             {
                                 let snippet: String = hc.content.chars().take(60).collect();
                                 actions.push(ChatRowAction::Reply {
@@ -1537,10 +2045,17 @@ impl DiscordLiteApp {
                             }
                             if hc.is_mine
                                 && !hc.is_system
-                                && ui
-                                    .add(egui::Button::new("✏").frame(false).small())
-                                    .on_hover_text("Chỉnh sửa")
-                                    .clicked()
+                                && icon_button(
+                                    ui,
+                                    DiscordIcon::Edit,
+                                    btn_sz,
+                                    15.0,
+                                    TEXT_MUTED,
+                                    BG_HOVER,
+                                    None,
+                                    "Chỉnh sửa",
+                                )
+                                .clicked()
                             {
                                 actions.push(ChatRowAction::StartEdit {
                                     message_id: hc.id.clone(),
@@ -1549,10 +2064,17 @@ impl DiscordLiteApp {
                             }
                             if !hc.is_system
                                 && active_guild_id.is_some()
-                                && ui
-                                    .add(egui::Button::new("🧵").frame(false).small())
-                                    .on_hover_text("Tạo Thread từ tin nhắn này")
-                                    .clicked()
+                                && icon_button(
+                                    ui,
+                                    DiscordIcon::Thread,
+                                    btn_sz,
+                                    15.0,
+                                    TEXT_MUTED,
+                                    BG_HOVER,
+                                    None,
+                                    "Tạo Thread từ tin nhắn này",
+                                )
+                                .clicked()
                             {
                                 let default_name: String = hc
                                     .content
@@ -1566,10 +2088,17 @@ impl DiscordLiteApp {
                                 });
                             }
                             if !hc.is_system
-                                && ui
-                                    .add(egui::Button::new("📌").frame(false).small())
-                                    .on_hover_text(if hc.pinned { "Bỏ ghim" } else { "Ghim" })
-                                    .clicked()
+                                && icon_button(
+                                    ui,
+                                    DiscordIcon::Pin,
+                                    btn_sz,
+                                    15.0,
+                                    if hc.pinned { TEXT_WARNING } else { TEXT_MUTED },
+                                    BG_HOVER,
+                                    None,
+                                    if hc.pinned { "Bỏ ghim" } else { "Ghim" },
+                                )
+                                .clicked()
                             {
                                 actions.push(ChatRowAction::TogglePin {
                                     message_id: hc.id.clone(),
@@ -1577,16 +2106,17 @@ impl DiscordLiteApp {
                                 });
                             }
                             if hc.is_mine
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("🗑").color(TEXT_ERROR),
-                                        )
-                                        .frame(false)
-                                        .small(),
-                                    )
-                                    .on_hover_text("Xoá tin nhắn")
-                                    .clicked()
+                                && icon_button(
+                                    ui,
+                                    DiscordIcon::Trash,
+                                    btn_sz,
+                                    15.0,
+                                    TEXT_ERROR,
+                                    Color32::from_rgba_unmultiplied(242, 63, 66, 36),
+                                    None,
+                                    "Xoá tin nhắn",
+                                )
+                                .clicked()
                             {
                                 actions.push(ChatRowAction::Delete {
                                     message_id: hc.id.clone(),
@@ -1725,6 +2255,71 @@ fn render_message_row(
 
     let mut body_top_y = ui.cursor().top();
 
+    // Discord-authentic vector L-elbow reply preview above avatar & author header.
+    if cozy && let Some(ref rep) = m.reply_to {
+        let (rep_rect, rep_resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::click());
+        let rep_resp = rep_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Bấm để nhảy tới tin nhắn gốc");
+        let spine_x = rep_rect.left() + 26.0;
+        let spine_y = rep_rect.center().y;
+        let elbow_col = if rep_resp.hovered() {
+            TEXT_BODY
+        } else {
+            Color32::from_rgb(78, 80, 88)
+        };
+        let stroke = egui::Stroke::new(2.0, elbow_col);
+        ui.painter()
+            .line_segment([Pos2::new(spine_x, rep_rect.bottom() + 4.0), Pos2::new(spine_x, spine_y + 3.0)], stroke);
+        ui.painter()
+            .line_segment([Pos2::new(spine_x, spine_y + 3.0), Pos2::new(spine_x + 3.0, spine_y)], stroke);
+        ui.painter()
+            .line_segment([Pos2::new(spine_x + 3.0, spine_y), Pos2::new(rep_rect.left() + 48.0, spine_y)], stroke);
+
+        let mut rep_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    Pos2::new(rep_rect.left() + 52.0, rep_rect.top()),
+                    rep_rect.max,
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        rep_ui.style_mut().interaction.selectable_labels = false;
+        draw_avatar_circle(
+            &mut rep_ui,
+            &rep.author_name,
+            &rep.author_name,
+            16.0,
+            None,
+            BG_CHAT,
+            egui::Sense::hover(),
+        );
+        rep_ui.add_space(5.0);
+        rep_ui.add(
+            egui::Label::new(
+                RichText::new(format!("@{}", rep.author_name))
+                    .size(12.0)
+                    .strong()
+                    .color(if rep_resp.hovered() { TEXT_PRIMARY } else { TEXT_BODY }),
+            )
+            .selectable(false),
+        );
+        rep_ui.add_space(6.0);
+        rep_ui.add(
+            egui::Label::new(
+                RichText::new(&rep.content_snippet)
+                    .size(12.0)
+                    .color(if rep_resp.hovered() { TEXT_BODY } else { TEXT_MUTED }),
+            )
+            .truncate()
+            .selectable(false),
+        );
+        if rep_resp.clicked() {
+            *jump_to_mid = Some(rep.message_id.clone());
+        }
+    }
+
     ui.horizontal_top(|ui| {
         ui.set_width(ui.available_width());
 
@@ -1763,13 +2358,13 @@ fn render_message_row(
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 8.0);
 
-            // Quoted reply preview line (clickable to jump to referenced message!)
-            if let Some(ref rep) = m.reply_to
+            if !cozy
+                && let Some(ref rep) = m.reply_to
                 && ui
                     .add(
                         egui::Button::new(
                             RichText::new(format!(
-                                "╭─ ↳ {}: {}",
+                                "Trả lời {}: {}",
                                 rep.author_name, rep.content_snippet
                             ))
                             .size(11.5)
@@ -1835,8 +2430,8 @@ fn render_message_row(
                         ui.label(RichText::new("(đã chỉnh sửa)").size(10.5).color(TEXT_MUTED));
                     }
                     if m.pinned {
-                        ui.label(RichText::new("📌").size(11.0).color(TEXT_WARNING))
-                            .on_hover_text("Tin nhắn đã ghim");
+                        let (pr, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), pr, DiscordIcon::Pin, TEXT_WARNING, 1.3);
                     }
                 });
             }
@@ -1894,6 +2489,7 @@ fn render_message_row(
                     revealed_spoilers,
                     resolve_user: &resolve_user,
                     resolve_channel: &resolve_channel,
+                    clicked_action: None,
                 };
                 if let Some(nodes) = parsed_nodes {
                     if let Some(err) = render_markdown(ui, nodes, &mut md_ctx) {
@@ -1903,6 +2499,20 @@ fn render_message_row(
                     let fallback = parse_markdown(&m.content);
                     if let Some(err) = render_markdown(ui, &fallback, &mut md_ctx) {
                         *link_err = Some(err);
+                    }
+                }
+                if let Some(click) = md_ctx.clicked_action {
+                    match click {
+                        MarkdownClickAction::OpenProfile {
+                            user_id,
+                            display_name,
+                        } => actions.push(ChatRowAction::OpenProfile {
+                            user_id,
+                            display_name,
+                        }),
+                        MarkdownClickAction::JumpChannel { channel_id } => {
+                            actions.push(ChatRowAction::JumpChannel { channel_id });
+                        }
                     }
                 }
             }
@@ -2024,14 +2634,11 @@ fn render_message_row(
 
             // Reaction pills
             if !m.reactions.is_empty() {
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     for r in &m.reactions {
-                        let fill = if r.me {
-                            Color32::from_rgba_unmultiplied(88, 101, 242, 76)
-                        } else {
-                            BG_SIDEBAR
-                        };
+                        let fill = if r.me { REACTION_ACTIVE_BG } else { BG_SIDEBAR };
                         let stroke_col = if r.me { BLURPLE } else { BG_DOCK };
                         let text_col = if r.me {
                             Color32::WHITE
@@ -2046,13 +2653,13 @@ fn render_message_row(
                                         r.emoji.display_label(),
                                         r.count
                                     ))
-                                    .size(12.0)
+                                    .size(12.5)
                                     .color(text_col),
                                 )
                                 .fill(fill)
                                 .stroke(egui::Stroke::new(1.0, stroke_col))
-                                .corner_radius(CornerRadius::same(6))
-                                .small(),
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(38.0, 24.0)),
                             )
                             .clicked()
                         {
@@ -2149,24 +2756,48 @@ fn render_horizontal_divider(
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let cy = rect.center().y;
-    let label_w = (label.chars().count() as f32 * 6.5 + 18.0).min(rect.width() * 0.5);
-    let mid_x = rect.center().x;
 
-    painter.line_segment(
-        [Pos2::new(rect.left() + 8.0, cy), Pos2::new(mid_x - label_w * 0.5, cy)],
-        egui::Stroke::new(1.0, line_col),
-    );
-    painter.line_segment(
-        [Pos2::new(mid_x + label_w * 0.5, cy), Pos2::new(rect.right() - 8.0, cy)],
-        egui::Stroke::new(1.0, line_col),
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        text_col,
-    );
+    if label == "MỚI" {
+        let tag_w = 34.0;
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 12.0, cy),
+                Pos2::new((rect.right() - tag_w - 8.0).max(rect.left() + 20.0), cy),
+            ],
+            egui::Stroke::new(1.0, line_col),
+        );
+        let tag_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - tag_w - 8.0, cy - 8.0),
+            Vec2::new(tag_w, 16.0),
+        );
+        painter.rect_filled(tag_rect, CornerRadius::same(4), line_col);
+        painter.text(
+            tag_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    } else {
+        let label_w = (label.chars().count() as f32 * 6.5 + 18.0).min(rect.width() * 0.5);
+        let mid_x = rect.center().x;
+
+        painter.line_segment(
+            [Pos2::new(rect.left() + 8.0, cy), Pos2::new(mid_x - label_w * 0.5, cy)],
+            egui::Stroke::new(1.0, line_col),
+        );
+        painter.line_segment(
+            [Pos2::new(mid_x + label_w * 0.5, cy), Pos2::new(rect.right() - 8.0, cy)],
+            egui::Stroke::new(1.0, line_col),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.0),
+            text_col,
+        );
+    }
     ui.add_space(4.0);
 }
 

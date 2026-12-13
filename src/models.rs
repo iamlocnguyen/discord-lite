@@ -259,6 +259,12 @@ pub struct LocalUserSettings {
     pub input_device: Option<String>,
     /// Selected WASAPI output device description (`None` = OS default).
     pub output_device: Option<String>,
+    /// Speaker output volume multiplier (`0.0..=2.0`, default `1.0`).
+    pub output_gain: f32,
+    /// Microphone capture volume multiplier (`0.0..=2.0`, default `1.0`).
+    pub mic_gain: f32,
+    /// Smooth RMS noise gate threshold (`0.0..=0.2`, `0.0` = disabled).
+    pub noise_gate: f32,
 }
 
 impl Default for LocalUserSettings {
@@ -269,8 +275,20 @@ impl Default for LocalUserSettings {
             cozy_mode: true,
             input_device: None,
             output_device: None,
+            output_gain: 1.0,
+            mic_gain: 1.0,
+            noise_gate: 0.0,
         }
     }
+}
+
+/// Snapshot of an active or ringing DM / Group DM call from Gateway `CALL_CREATE`/`CALL_UPDATE`.
+#[derive(Debug, Clone)]
+pub struct DmCallInfo {
+    pub channel_id: String,
+    pub message_id: Option<String>,
+    pub ringing_user_ids: Vec<String>,
+    pub participant_ids: Vec<String>,
 }
 
 /// Member entry displayed in the collapsible right-hand member sidebar.
@@ -415,6 +433,7 @@ pub enum NetCommand {
         query: String,
     },
     SendMessage {
+        op_id: OpId,
         channel_id: String,
         content: String,
         reply_to_message_id: Option<String>,
@@ -480,6 +499,15 @@ pub enum NetCommand {
         input_device: Option<String>,
         output_device: Option<String>,
     },
+    SetAudioTuning {
+        output_gain: f32,
+        mic_gain: f32,
+        noise_gate: f32,
+    },
+    StartMicTest {
+        input_device: Option<String>,
+    },
+    StopMicTest,
     OpenDmWithUser {
         user_id: String,
     },
@@ -487,6 +515,9 @@ pub enum NetCommand {
         guild_id: Option<String>,
         channel_id: String,
         channel_name: String,
+    },
+    DeclineDmCall {
+        channel_id: String,
     },
     LeaveVoice,
     SetMute(bool),
@@ -681,8 +712,20 @@ pub enum NetEvent {
         message_id: String,
     },
     MessageSent {
+        op_id: OpId,
         channel_id: String,
     },
+    SendMessageFailed {
+        op_id: OpId,
+        channel_id: String,
+        error: String,
+    },
+    DmCallUpdated(DmCallInfo),
+    DmCallDeleted {
+        channel_id: String,
+        message_id: Option<String>,
+    },
+    MicTestLevel(f32),
     VoiceStatus {
         channel_name: String,
         status: String,
@@ -695,6 +738,24 @@ pub enum NetEvent {
     },
     Error(String),
     Disconnected(String),
+}
+
+/// Clamps speaker/microphone gain multipliers into safe finite bounds (`0.0..=2.0`).
+pub fn sanitize_audio_gain(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 2.0)
+    } else {
+        1.0
+    }
+}
+
+/// Clamps RMS noise gate threshold into safe finite bounds (`0.0..=0.2`).
+pub fn sanitize_noise_gate(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 0.2)
+    } else {
+        0.0
+    }
 }
 
 /// Validates that a Discord ID is a numeric snowflake before interpolating into URLs.
