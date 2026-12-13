@@ -1,0 +1,226 @@
+name: Build desktop downloads
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "build.rs"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          commit_msg=$(git log -1 --pretty=%B)
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            if grep -qiE '\[skip release\]' <<<"$commit_msg"; then
+              echo "Commit requests [skip release]; skipping release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          base=$(sed -n '/^\[package\]/,/^\[dependencies/s/^version *= *"\([0-9.]*\)".*/\1/p' Cargo.toml | head -n1)
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if ! [[ "$tag" =~ $re ]]; then
+              echo "Tag $tag is not strict vX.Y.Z; skipping."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            v="${tag#v}"
+          else
+            here=$(git tag --points-at HEAD | grep -E "$re" | sort -V | tail -n1 || true)
+            last=$(git tag | grep -E "$re" | sort -V | tail -n1 || true)
+            if [[ -n "$here" ]]; then
+              v="${here#v}"
+            elif [[ -n "$last" ]]; then
+              if ! git merge-base --is-ancestor "$last" HEAD; then
+                echo "HEAD is not a descendant of latest tag $last; skipping duplicate release."
+                echo "should_release=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              IFS=. read -r a b c <<<"${last#v}"
+              next="$a.$b.$((c + 1))"
+              v=$(printf '%s\n%s\n' "$base" "$next" | sort -V | tail -n1)
+            else
+              v="$base"
+            fi
+            tag="v$v"
+          fi
+
+          echo "Resolved release version=$v tag=$tag"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: i686-pc-windows-msvc
+            label: windows-x86
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: windows-x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            label: windows-arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_BUILD_WARNINGS: allow
+      DISCORD_LITE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build Windows binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Windows download
+        shell: pwsh
+        run: |
+          $exe = "target/${{ matrix.target }}/release/discord-lite.exe"
+          if (-not (Test-Path $exe)) { throw "Missing built binary: $exe" }
+          Copy-Item $exe (Join-Path $env:RUNNER_TEMP 'DiscordLite-${{ matrix.label }}.exe')
+
+      - name: Upload packaged download
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.label }}
+          path: ${{ runner.temp }}/DiscordLite-${{ matrix.label }}.exe
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build]
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate latest.json manifest
+        run: |
+          set -euo pipefail
+          COMMIT_SUBJECT=$(git log -1 --pretty=%s)
+          export COMMIT_SUBJECT
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          v = os.environ["RELEASE_VERSION"]
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          notes = os.environ.get("COMMIT_SUBJECT", "").strip()
+
+          mapping = {
+              "windows-x86_64": "DiscordLite-windows-x64.exe",
+              "windows-x86": "DiscordLite-windows-x86.exe",
+              "windows-aarch64": "DiscordLite-windows-arm64.exe",
+          }
+
+          assets = {}
+          for plat, fname in mapping.items():
+              fpath = pathlib.Path("dist", fname)
+              if not fpath.is_file():
+                  raise SystemExit(f"Missing packaged artifact: {fpath}")
+              data = fpath.read_bytes()
+              assets[plat] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{fname}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+              }
+
+          manifest = {
+              "version": v,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": notes,
+              "assets": assets,
+          }
+          pathlib.Path("dist/latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Publish immutable draft-first release
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          v="$RELEASE_VERSION"
+
+          existing_draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || true)
+          if [[ "$existing_draft" == "false" ]]; then
+            echo "Release $tag already published; skipping."
+            exit 0
+          fi
+          if [[ "$existing_draft" == "true" ]]; then
+            gh release delete "$tag" -y
+          fi
+
+          notes_file=$(mktemp)
+          printf '%s\n' \
+            'Bản tải cho Windows là file `.exe` chạy trực tiếp (x64, ARM64, x86).' \
+            > "$notes_file"
+
+          gh release create "$tag" dist/* \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Discord Lite $v" \
+            --notes "$(cat "$notes_file")" \
+            --generate-notes
+
+          gh release edit "$tag" --draft=false --latest
