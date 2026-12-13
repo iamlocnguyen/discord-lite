@@ -1,7 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
@@ -12,16 +12,38 @@ use crate::models::{sanitize_audio_gain, sanitize_noise_gate};
 
 /// Discord standard Opus audio sample rate (48 kHz).
 const DISCORD_SAMPLE_RATE: u32 = 48_000;
-/// 20 ms frame size per channel at 48 kHz.
+/// 20 ms frame size per channel at 48 kHz (used for outbound frames and FEC/PLC synthesis).
 const OPUS_FRAME_SAMPLES: usize = 960;
+/// Maximum Opus packet duration per RFC 6716 (120 ms at 48 kHz) to accept 20/40/60 ms browser/mobile peers.
+const OPUS_MAX_FRAME_SAMPLES: usize = OPUS_FRAME_SAMPLES * 6;
 /// Stereo interleaved frame size (960 * 2 = 1920 f32 samples).
 const OPUS_STEREO_SAMPLES: usize = OPUS_FRAME_SAMPLES * 2;
-/// Initial jitter pre-buffer target (40 ms stereo = 2 Opus frames) before playback starts.
-const JITTER_PREBUFFER_SAMPLES: usize = OPUS_STEREO_SAMPLES * 2;
-/// Hard ceiling for buffered speaker samples per participant (120 ms stereo) to prevent burst latency drift.
-const MAX_PLAYBACK_BUFFER_SAMPLES: usize = OPUS_STEREO_SAMPLES * 6;
-/// Silent/underrun frame count (~100 ms at 48 kHz) before resetting jitter priming for the next talk spurt.
-const UNDERRUN_RESET_FRAMES: usize = 4800;
+/// Stereo interleaved scratch buffer size for decoding up to 120 ms Opus packets.
+const OPUS_MAX_STEREO_SAMPLES: usize = OPUS_MAX_FRAME_SAMPLES * 2;
+/// Initial jitter pre-buffer target (60 ms stereo = 3 Opus frames) before playback starts.
+const JITTER_PREBUFFER_SAMPLES: usize = OPUS_STEREO_SAMPLES * 3;
+/// Maximum buffered playback wait (~60 ms at 48 kHz) before forcing start of a short lone talkspurt.
+const JITTER_PREBUFFER_MAX_WAIT_FRAMES: usize = 2880;
+/// Target playback buffer depth after trimming overflow bursts (120 ms stereo).
+const OVERFLOW_TRIM_TARGET_SAMPLES: usize = OPUS_STEREO_SAMPLES * 6;
+/// Hard ceiling for buffered speaker samples per participant (200 ms stereo = 10 Opus frames).
+const MAX_PLAYBACK_BUFFER_SAMPLES: usize = OPUS_STEREO_SAMPLES * 10;
+/// Smooth linear crossfade/ramp duration (~4 ms at 48 kHz) across silence, recovery, and overflow trims.
+const CLICK_RAMP_FRAMES: usize = 192;
+/// Out-of-order future packets tolerated before flushing missing sequence gaps.
+const REORDER_MAX_FUTURE_PACKETS: usize = 2;
+/// Maximum queued packets held in a participant's RTP reorder map (~320 ms).
+const REORDER_MAX_QUEUE_LEN: usize = 16;
+/// Wall-clock deadline (ms) to wait for an out-of-order RTP packet before declaring it lost.
+const REORDER_WAIT_TIMEOUT_MS: u64 = 24;
+/// Maximum consecutive 20 ms frames synthesized via FEC/PLC per gap (60 ms) to avoid robotic echo.
+const MAX_PLC_FRAMES: usize = 3;
+/// Signed sequence distance threshold (~1 s) where expected sequence resynchronizes instead of PLCing.
+const SEQ_RESYNC_GAP: i16 = 50;
+/// Wall-clock silence gap (ms) after which DTX talkspurt resumption resets sequence tracking cleanly.
+const TALKSPURT_GAP_MS: u64 = 350;
+/// High base offset for unwrapped 64-bit RTP sequence numbers so backward wrap deltas never underflow.
+const SEQ_UNWRAP_BASE: u64 = 1u64 << 32;
 /// Idle timeout before pruning an inactive remote speaker stream (seconds).
 const SPEAKER_IDLE_TIMEOUT_SECS: u64 = 5;
 
@@ -62,16 +84,144 @@ pub fn list_audio_devices() -> AudioDeviceInventory {
     AudioDeviceInventory { inputs, outputs }
 }
 
-/// Per-participant decoded audio jitter buffer and fractional playback cursor.
+/// Encoded packet waiting inside the per-SSRC RTP sequence reorder buffer.
+struct PendingPacket {
+    data: Vec<u8>,
+    received_at: Instant,
+}
+
+/// Per-participant Opus decoder and wrap-aware RTP sequence reorder queue.
+///
+/// Kept isolated from [`SpeakerStream`] so the WASAPI audio thread never contends on
+/// sequence ordering, heap allocations, or Opus decoding.
+struct SpeakerDecoderState {
+    decoder: OpusDecoder,
+    expected_ext: Option<u64>,
+    pending: BTreeMap<u64, PendingPacket>,
+    last_packet_at: Instant,
+}
+
+impl SpeakerDecoderState {
+    /// Initializes a 48 kHz stereo Opus decoder and empty reorder queue for a participant SSRC.
+    fn new() -> Self {
+        Self {
+            decoder: OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo)
+                .expect("Failed to initialize OpusDecoder"),
+            expected_ext: None,
+            pending: BTreeMap::new(),
+            last_packet_at: Instant::now(),
+        }
+    }
+
+    /// Re-anchors the unwrapped monotonic sequence counter to `seq` (clearing any stale queued packets).
+    fn resync_to(&mut self, seq: u16) {
+        self.pending.clear();
+        self.expected_ext = Some(SEQ_UNWRAP_BASE + u64::from(seq));
+    }
+}
+
+/// Maps a 16-bit RTP sequence number onto a monotonic 64-bit timeline relative to `expected_ext`.
+///
+/// Uses RFC 1982 signed half-space differences (`wrapping_sub(...) as i16`) so wrap-around across
+/// `65535 -> 0` sorts strictly in chronological order.
+fn unwrap_rtp_seq(seq: u16, expected_ext: u64) -> (u64, i16) {
+    let expected_u16 = (expected_ext & 0xFFFF) as u16;
+    let delta = seq.wrapping_sub(expected_u16) as i16;
+    let ext = if delta >= 0 {
+        expected_ext + (delta as u64)
+    } else {
+        expected_ext.saturating_sub(u64::from(delta.unsigned_abs()))
+    };
+    (ext, delta)
+}
+
+/// Appends sanitized stereo PCM frames (`NaN`/`Inf` replaced with silence) into `dst`.
+fn append_sanitized_pcm(dst: &mut Vec<f32>, src: &[f32]) {
+    dst.extend(src.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
+}
+
+/// Drains ready in-order, FEC-reconstructed, and PLC-concealed PCM samples from `state` into `out_pcm`.
+///
+/// Forces gap concealment once `REORDER_WAIT_TIMEOUT_MS` elapses or the future queue reaches
+/// `REORDER_MAX_FUTURE_PACKETS`, preventing indefinite stalls on packet loss.
+fn drain_speaker_decoder(
+    state: &mut SpeakerDecoderState,
+    now: Instant,
+    force_conceal_gaps: bool,
+    out_pcm: &mut Vec<f32>,
+) {
+    let mut pcm = [0.0f32; OPUS_MAX_STEREO_SAMPLES];
+    let mut plc_pcm = [0.0f32; OPUS_STEREO_SAMPLES];
+
+    while let Some(&first_ext) = state.pending.keys().next() {
+        let expected_ext = state.expected_ext.unwrap_or(first_ext);
+
+        if first_ext <= expected_ext {
+            if let Some(pkt) = state.pending.remove(&first_ext) {
+                if let Ok(n) = state
+                    .decoder
+                    .decode(&pkt.data, OPUS_MAX_FRAME_SAMPLES, &mut pcm)
+                {
+                    append_sanitized_pcm(out_pcm, &pcm[..n * 2]);
+                }
+                state.expected_ext = Some(first_ext + 1);
+            }
+            continue;
+        }
+
+        let gap = (first_ext - expected_ext) as usize;
+        let oldest_wait_elapsed = state.pending.get(&first_ext).is_some_and(|p| {
+            now.duration_since(p.received_at) >= Duration::from_millis(REORDER_WAIT_TIMEOUT_MS)
+        });
+
+        let should_flush = force_conceal_gaps
+            || gap > REORDER_MAX_FUTURE_PACKETS
+            || state.pending.len() >= REORDER_MAX_FUTURE_PACKETS
+            || oldest_wait_elapsed;
+
+        if !should_flush {
+            break;
+        }
+
+        // Conceal up to MAX_PLC_FRAMES lost packets cleanly; use in-band FEC on the final frame before first_ext.
+        let conceal_frames = gap.min(MAX_PLC_FRAMES);
+        let next_packet_ref = state.pending.get(&first_ext).map(|p| p.data.as_slice());
+        for idx in 0..conceal_frames {
+            let is_adjacent_to_next = idx + 1 == conceal_frames && conceal_frames == gap;
+            let recovered = if is_adjacent_to_next
+                && let Some(next_pkt) = next_packet_ref
+                && let Ok(n) = state
+                    .decoder
+                    .decode_fec(next_pkt, OPUS_FRAME_SAMPLES, &mut plc_pcm)
+            {
+                n
+            } else {
+                state
+                    .decoder
+                    .decode(&[], OPUS_FRAME_SAMPLES, &mut plc_pcm)
+                    .unwrap_or(0)
+            };
+            if recovered > 0 {
+                append_sanitized_pcm(out_pcm, &plc_pcm[..recovered * 2]);
+            }
+        }
+        state.expected_ext = Some(first_ext);
+    }
+}
+
+/// Per-participant decoded audio jitter buffer, fractional playback cursor, and click-ramp state.
 struct SpeakerStream {
     buf: VecDeque<f32>,
     pos: f64,
     last_l: f32,
     last_r: f32,
     primed: bool,
-    wait_callbacks: u32,
+    wait_frames: usize,
     empty_frames: usize,
-    last_seq: Option<u16>,
+    ramp_pos: usize,
+    ramp_len: usize,
+    ramp_from_l: f32,
+    ramp_from_r: f32,
     last_active: Instant,
 }
 
@@ -83,11 +233,37 @@ impl SpeakerStream {
             last_l: 0.0,
             last_r: 0.0,
             primed: false,
-            wait_callbacks: 0,
+            wait_frames: 0,
             empty_frames: 0,
-            last_seq: None,
+            ramp_pos: 0,
+            ramp_len: 0,
+            ramp_from_l: 0.0,
+            ramp_from_r: 0.0,
             last_active: Instant::now(),
         }
+    }
+
+    /// Starts a ~4 ms linear transition from the previous output sample to preserve waveform continuity.
+    fn arm_ramp(&mut self) {
+        self.ramp_from_l = self.last_l;
+        self.ramp_from_r = self.last_r;
+        self.ramp_pos = 0;
+        self.ramp_len = CLICK_RAMP_FRAMES;
+    }
+
+    /// Clears buffered samples and resets playout state without freeing the ring allocation.
+    fn reset_playout(&mut self) {
+        self.buf.clear();
+        self.pos = 0.0;
+        self.last_l = 0.0;
+        self.last_r = 0.0;
+        self.primed = false;
+        self.wait_frames = 0;
+        self.empty_frames = 0;
+        self.ramp_pos = 0;
+        self.ramp_len = 0;
+        self.ramp_from_l = 0.0;
+        self.ramp_from_r = 0.0;
     }
 }
 
@@ -235,7 +411,8 @@ pub struct AudioEngine {
     local_speaking: Arc<AtomicBool>,
     controls: Arc<AudioControls>,
     playback_streams: Arc<Mutex<HashMap<u32, SpeakerStream>>>,
-    decoders: Mutex<HashMap<u32, OpusDecoder>>,
+    decoders: Mutex<HashMap<u32, SpeakerDecoderState>>,
+    pending_reorder_hint: AtomicBool,
     deafened: Arc<AtomicBool>,
     startup_warning: Mutex<Option<String>>,
 }
@@ -346,6 +523,7 @@ impl AudioEngine {
                 controls,
                 playback_streams,
                 decoders: Mutex::new(HashMap::new()),
+                pending_reorder_hint: AtomicBool::new(false),
                 deafened,
                 startup_warning: Mutex::new(startup_warning),
             },
@@ -429,94 +607,218 @@ impl AudioEngine {
         !self.muted.load(Ordering::Relaxed) && self.local_speaking.load(Ordering::Relaxed)
     }
 
-    /// Decodes an incoming Opus packet for `ssrc` without sequence FEC tracking.
+    /// Decodes an incoming Opus packet for `ssrc` without sequence FEC/reorder tracking.
     #[allow(dead_code)]
     pub fn push_incoming_opus(&self, ssrc: u32, opus_packet: &[u8]) {
         self.push_incoming_opus_seq(ssrc, None, opus_packet);
     }
 
-    /// Decodes an incoming Opus packet for `ssrc`, recovering single-packet loss via In-band FEC when
-    /// `rtp_seq` advances by 2, and appends PCM to that speaker's bounded jitter queue.
+    /// Returns `true` when at least one SSRC reorder queue holds deferred future packets.
+    pub fn has_pending_reorder(&self) -> bool {
+        self.pending_reorder_hint.load(Ordering::Relaxed)
+    }
+
+    /// Queues or decodes an incoming Opus packet for `ssrc` with wrap-aware RTP reordering,
+    /// in-band FEC / Opus PLC concealment, and bounded lock contention against WASAPI playout.
+    ///
+    /// Invalid/corrupted Opus payloads and stale out-of-window packets are ignored safely without
+    /// modifying playout buffers.
     pub fn push_incoming_opus_seq(&self, ssrc: u32, rtp_seq: Option<u16>, opus_packet: &[u8]) {
-        if self.deafened.load(Ordering::Relaxed) || opus_packet.is_empty() {
+        if opus_packet.is_empty() {
+            return;
+        }
+        if self.deafened.load(Ordering::Relaxed) {
+            self.pending_reorder_hint.store(false, Ordering::Relaxed);
             return;
         }
 
-        let prev_seq = self
-            .playback_streams
-            .lock()
-            .ok()
-            .and_then(|s| s.get(&ssrc).and_then(|st| st.last_seq));
-
-        if let (Some(seq), Some(prev)) = (rtp_seq, prev_seq)
-            && seq == prev
-        {
-            return; // Ignore duplicate RTP packet.
-        }
-
-        let mut fec_pcm = [0.0f32; OPUS_STEREO_SAMPLES];
-        let mut fec_samples = 0usize;
-        let mut pcm = [0.0f32; OPUS_STEREO_SAMPLES];
-        let decoded_samples = {
+        let now = Instant::now();
+        let mut decoded_pcm = Vec::new();
+        let any_pending = {
             let Ok(mut map) = self.decoders.lock() else {
                 return;
             };
-            let decoder = map.entry(ssrc).or_insert_with(|| {
-                OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo)
-                    .expect("Failed to initialize OpusDecoder")
-            });
+            // Prune long-idle remote speaker decoders outside the realtime audio thread.
+            if map.len() > 4 {
+                map.retain(|&id, st| {
+                    id == ssrc
+                        || now.duration_since(st.last_packet_at).as_secs()
+                            < SPEAKER_IDLE_TIMEOUT_SECS * 6
+                });
+            }
+            let state = map.entry(ssrc).or_insert_with(SpeakerDecoderState::new);
 
-            if let (Some(seq), Some(prev)) = (rtp_seq, prev_seq)
-                && seq == prev.wrapping_add(2)
-                && let Ok(n) = decoder.decode_fec(opus_packet, OPUS_FRAME_SAMPLES, &mut fec_pcm)
-            {
-                fec_samples = n * 2;
+            match rtp_seq {
+                Some(seq) => {
+                    if state.expected_ext.is_none() {
+                        state.resync_to(seq);
+                    }
+                    let expected_ext = state
+                        .expected_ext
+                        .unwrap_or(SEQ_UNWRAP_BASE + u64::from(seq));
+                    let (mut ext_seq, delta) = unwrap_rtp_seq(seq, expected_ext);
+
+                    let talkspurt_resumed = now.duration_since(state.last_packet_at)
+                        >= Duration::from_millis(TALKSPURT_GAP_MS)
+                        && delta != 0;
+                    if delta.abs() > SEQ_RESYNC_GAP || talkspurt_resumed {
+                        // Drain any pre-gap queued packets only before re-anchoring a resumed talkspurt.
+                        if talkspurt_resumed && !state.pending.is_empty() {
+                            drain_speaker_decoder(state, now, true, &mut decoded_pcm);
+                        }
+                        state.resync_to(seq);
+                        ext_seq = SEQ_UNWRAP_BASE + u64::from(seq);
+                    }
+                    state.last_packet_at = now;
+
+                    let current_expected = state.expected_ext.unwrap_or(ext_seq);
+                    if ext_seq < current_expected {
+                        // Duplicate or stale packet that arrived after PLC already moved past its slot.
+                        let still_pending = map.values().any(|st| !st.pending.is_empty());
+                        self.pending_reorder_hint
+                            .store(still_pending, Ordering::Relaxed);
+                        return;
+                    }
+
+                    // Keep queue size bounded even under severe UDP burst flooding.
+                    if state.pending.len() >= REORDER_MAX_QUEUE_LEN
+                        && !state.pending.contains_key(&ext_seq)
+                    {
+                        drain_speaker_decoder(state, now, true, &mut decoded_pcm);
+                    }
+                    state
+                        .pending
+                        .entry(ext_seq)
+                        .or_insert_with(|| PendingPacket {
+                            data: opus_packet.to_vec(),
+                            received_at: now,
+                        });
+
+                    drain_speaker_decoder(state, now, false, &mut decoded_pcm);
+                }
+                None => {
+                    state.last_packet_at = now;
+                    state.pending.clear();
+                    state.expected_ext = None;
+                    let mut pcm = [0.0f32; OPUS_MAX_STEREO_SAMPLES];
+                    if let Ok(n) = state
+                        .decoder
+                        .decode(opus_packet, OPUS_MAX_FRAME_SAMPLES, &mut pcm)
+                    {
+                        append_sanitized_pcm(&mut decoded_pcm, &pcm[..n * 2]);
+                    }
+                }
             }
 
-            match decoder.decode(opus_packet, OPUS_FRAME_SAMPLES, &mut pcm) {
-                Ok(n) => n * 2,
-                Err(_) => return,
+            map.values().any(|st| !st.pending.is_empty())
+        };
+        self.pending_reorder_hint
+            .store(any_pending, Ordering::Relaxed);
+
+        if !decoded_pcm.is_empty() {
+            self.push_decoded_pcm(ssrc, &decoded_pcm, now);
+        }
+    }
+
+    /// Flushes deferred out-of-order packets once their jitter wait deadline expires.
+    ///
+    /// Returns `true` if any participant still holds newer packets waiting inside the reorder window.
+    pub fn flush_expired_reorder_packets(&self) -> bool {
+        if self.deafened.load(Ordering::Relaxed) {
+            self.pending_reorder_hint.store(false, Ordering::Relaxed);
+            return false;
+        }
+
+        let now = Instant::now();
+        let mut flushed: Vec<(u32, Vec<f32>)> = Vec::new();
+        let any_pending = {
+            let Ok(mut map) = self.decoders.lock() else {
+                return false;
+            };
+            for (&ssrc, state) in map.iter_mut() {
+                if state.pending.is_empty() {
+                    continue;
+                }
+                let oldest_expired = state.pending.values().next().is_some_and(|p| {
+                    now.duration_since(p.received_at)
+                        >= Duration::from_millis(REORDER_WAIT_TIMEOUT_MS)
+                });
+                if !oldest_expired {
+                    continue;
+                }
+                let mut pcm = Vec::new();
+                drain_speaker_decoder(state, now, true, &mut pcm);
+                if !pcm.is_empty() {
+                    flushed.push((ssrc, pcm));
+                }
+            }
+            map.values().any(|st| !st.pending.is_empty())
+        };
+        self.pending_reorder_hint
+            .store(any_pending, Ordering::Relaxed);
+
+        for (ssrc, pcm) in flushed {
+            self.push_decoded_pcm(ssrc, &pcm, now);
+        }
+        any_pending
+    }
+
+    /// Appends pre-decoded stereo 48 kHz PCM into `ssrc`'s bounded jitter queue under minimal lock duration.
+    fn push_decoded_pcm(&self, ssrc: u32, pcm: &[f32], now: Instant) {
+        if pcm.is_empty() || self.deafened.load(Ordering::Relaxed) {
+            return;
+        }
+        // Keep only the trailing window if a burst exceeded the buffer cap so extend never reallocates.
+        let keep_start = pcm.len().saturating_sub(MAX_PLAYBACK_BUFFER_SAMPLES) & !1;
+        let slice = &pcm[keep_start..];
+        let new_stream_fallback = {
+            let Ok(streams) = self.playback_streams.lock() else {
+                return;
+            };
+            if !streams.contains_key(&ssrc) {
+                Some(SpeakerStream::new())
+            } else {
+                None
             }
         };
 
-        if decoded_samples == 0 && fec_samples == 0 {
+        let Ok(mut streams) = self.playback_streams.lock() else {
             return;
-        }
+        };
+        // Prune idle remote speakers here so the realtime WASAPI callback never frees HashMap memory.
+        streams.retain(|&id, st| {
+            id == ssrc || now.duration_since(st.last_active).as_secs() < SPEAKER_IDLE_TIMEOUT_SECS
+        });
+        let stream = streams
+            .entry(ssrc)
+            .or_insert_with(|| new_stream_fallback.unwrap_or_else(SpeakerStream::new));
 
-        if let Ok(mut streams) = self.playback_streams.lock() {
-            // Prune silent/disconnected SSRCs so stale streams never accumulate.
-            let now = Instant::now();
-            streams.retain(|&id, st| {
-                id == ssrc || now.duration_since(st.last_active).as_secs() < SPEAKER_IDLE_TIMEOUT_SECS
-            });
-
-            let stream = streams.entry(ssrc).or_insert_with(SpeakerStream::new);
-            stream.last_seq = rtp_seq;
-            let total_new = fec_samples + decoded_samples;
-            if stream.buf.len() + total_new > MAX_PLAYBACK_BUFFER_SAMPLES {
-                let excess = (stream.buf.len() + total_new) - MAX_PLAYBACK_BUFFER_SAMPLES;
-                // Keep stereo L/R alignment intact by always draining an even sample count.
-                let even_drain = ((excess + 1) & !1).min(stream.buf.len() & !1);
-                if even_drain > 0 {
-                    stream.buf.drain(..even_drain);
-                    let dropped_frames = (even_drain / 2) as f64;
-                    stream.pos = (stream.pos - dropped_frames).max(0.0);
+        if stream.buf.len() + slice.len() > MAX_PLAYBACK_BUFFER_SAMPLES {
+            // Trim back to target cushion (~120 ms) rather than hovering at ceiling, and arm anti-click ramp.
+            let target_kept = OVERFLOW_TRIM_TARGET_SAMPLES.saturating_sub(slice.len());
+            let excess = stream.buf.len().saturating_sub(target_kept);
+            // Keep stereo L/R pair alignment by draining an even sample count.
+            let even_drain = ((excess + 1) & !1).min(stream.buf.len() & !1);
+            if even_drain > 0 {
+                stream.buf.drain(..even_drain);
+                let dropped_frames = (even_drain / 2) as f64;
+                stream.pos = (stream.pos - dropped_frames).max(0.0);
+                if stream.primed {
+                    stream.arm_ramp();
                 }
             }
-            if fec_samples > 0 {
-                stream.buf.extend(&fec_pcm[..fec_samples]);
-            }
-            if decoded_samples > 0 {
-                stream.buf.extend(&pcm[..decoded_samples]);
-            }
-            stream.last_active = now;
         }
+        stream.buf.extend(slice);
+        stream.last_active = now;
     }
 
     /// Removes a participant's decoder and playback buffer immediately on disconnect (`Op 13`).
     pub fn remove_ssrc(&self, ssrc: u32) {
         if let Ok(mut map) = self.decoders.lock() {
             map.remove(&ssrc);
+            let any_pending = map.values().any(|st| !st.pending.is_empty());
+            self.pending_reorder_hint
+                .store(any_pending, Ordering::Relaxed);
         }
         if let Ok(mut streams) = self.playback_streams.lock() {
             streams.remove(&ssrc);
@@ -889,38 +1191,47 @@ fn fill_output_f32(
 ) {
     if deafened.load(Ordering::Relaxed) {
         out.fill(0.0);
-        if let Ok(mut streams) = playback_streams.lock() {
+        if let Ok(mut streams) = playback_streams.try_lock() {
             for st in streams.values_mut() {
-                st.buf.clear();
-                st.pos = 0.0;
-                st.last_l = 0.0;
-                st.last_r = 0.0;
-                st.primed = false;
-                st.wait_callbacks = 0;
-                st.empty_frames = 0;
+                st.reset_playout();
             }
         }
         return;
     }
 
-    let Ok(mut streams) = playback_streams.lock() else {
+    // Bounded non-blocking acquisition so the WASAPI audio thread never stalls on OS mutex waits.
+    let mut streams_guard = None;
+    for _ in 0..64 {
+        if let Ok(guard) = playback_streams.try_lock() {
+            streams_guard = Some(guard);
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    let Some(mut streams) = streams_guard else {
         out.fill(0.0);
         return;
     };
 
-    // Check jitter pre-buffer priming once per callback so brief 20-40 ms jitter never starves playback.
+    let frames = out.len() / out_channels.max(1);
+    let callback_src_frames = ((frames as f64) * ratio).round().max(1.0) as usize;
+    let out_gain = controls.output_gain();
+
+    // Prime only once enough 48 kHz cushion (~60 ms) is buffered, and arm a fade-in ramp from silence.
     for st in streams.values_mut() {
         if !st.primed && !st.buf.is_empty() {
-            st.wait_callbacks = st.wait_callbacks.saturating_add(1);
-            if st.buf.len() >= JITTER_PREBUFFER_SAMPLES || st.wait_callbacks >= 3 {
+            st.wait_frames = st.wait_frames.saturating_add(callback_src_frames);
+            if st.buf.len() >= JITTER_PREBUFFER_SAMPLES
+                || st.wait_frames >= JITTER_PREBUFFER_MAX_WAIT_FRAMES
+            {
                 st.primed = true;
-                st.wait_callbacks = 0;
+                st.wait_frames = 0;
                 st.empty_frames = 0;
+                st.arm_ramp();
             }
         }
     }
 
-    let frames = out.len() / out_channels.max(1);
     for f in 0..frames {
         let mut mix_l = 0.0f32;
         let mut mix_r = 0.0f32;
@@ -930,28 +1241,46 @@ fn fill_output_f32(
                 continue;
             }
             let avail = st.buf.len() / 2;
-            if avail == 0 {
-                // Smooth ~5 ms exponential decay avoids audible clicks across brief underruns.
-                st.last_l *= 0.992;
-                st.last_r *= 0.992;
-                mix_l += st.last_l;
-                mix_r += st.last_r;
+            let idx0 = st.pos.floor() as usize;
+
+            if idx0 >= avail {
+                // Clamp cursor so post-loop batch drain consumes cleanly down to empty.
+                st.pos = avail as f64;
+                if st.empty_frames == 0 {
+                    st.ramp_from_l = st.last_l;
+                    st.ramp_from_r = st.last_r;
+                }
+                let remain =
+                    (1.0 - ((st.empty_frames + 1) as f32 / CLICK_RAMP_FRAMES as f32)).max(0.0);
+                let fade_l = st.ramp_from_l * remain;
+                let fade_r = st.ramp_from_r * remain;
+                st.last_l = fade_l;
+                st.last_r = fade_r;
+                mix_l += fade_l;
+                mix_r += fade_r;
                 st.empty_frames = st.empty_frames.saturating_add(1);
-                if st.empty_frames >= UNDERRUN_RESET_FRAMES {
+                if st.empty_frames >= CLICK_RAMP_FRAMES {
+                    // Re-arm jitter prebuffering once fade-out completes (~4 ms) instead of 20-50 Hz buzz cycling.
                     st.primed = false;
-                    st.wait_callbacks = 0;
+                    st.wait_frames = 0;
                     st.last_l = 0.0;
                     st.last_r = 0.0;
+                    st.ramp_len = 0;
+                    st.ramp_pos = 0;
                 }
                 continue;
             }
 
-            st.empty_frames = 0;
-            let idx0 = (st.pos.floor() as usize).min(avail - 1);
+            if st.empty_frames > 0 {
+                // Packet arrived mid-fadeout: ramp from the decaying tail to preserve waveform continuity.
+                st.empty_frames = 0;
+                st.arm_ramp();
+            }
+
             let frac = (st.pos - (idx0 as f64)).clamp(0.0, 1.0) as f32;
             let l0 = st.buf[idx0 * 2];
             let r0 = st.buf[idx0 * 2 + 1];
-            let (l, r) = if idx0 + 1 < avail {
+            let (mut l, mut r) = if idx0 + 1 < avail {
                 let l1 = st.buf[(idx0 + 1) * 2];
                 let r1 = st.buf[(idx0 + 1) * 2 + 1];
                 (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
@@ -959,20 +1288,24 @@ fn fill_output_f32(
                 (l0, r0)
             };
 
+            if st.ramp_len > 0 && st.ramp_pos < st.ramp_len {
+                let alpha = (st.ramp_pos + 1) as f32 / (st.ramp_len as f32);
+                l = st.ramp_from_l + (l - st.ramp_from_l) * alpha;
+                r = st.ramp_from_r + (r - st.ramp_from_r) * alpha;
+                st.ramp_pos += 1;
+                if st.ramp_pos >= st.ramp_len {
+                    st.ramp_len = 0;
+                    st.ramp_pos = 0;
+                }
+            }
+
             st.last_l = l;
             st.last_r = r;
             mix_l += l;
             mix_r += r;
-
             st.pos += ratio;
-            let consume = (st.pos.floor() as usize).min(avail);
-            if consume > 0 {
-                st.buf.drain(..consume * 2);
-                st.pos -= consume as f64;
-            }
         }
 
-        let out_gain = controls.output_gain();
         mix_l = (mix_l * out_gain).clamp(-1.0, 1.0);
         mix_r = (mix_r * out_gain).clamp(-1.0, 1.0);
 
@@ -985,6 +1318,19 @@ fn fill_output_f32(
             for ch in 2..out_channels {
                 out[base + ch] = 0.0;
             }
+        }
+    }
+
+    // Drain consumed source frames once per callback instead of mutating VecDeque on every sample.
+    for st in streams.values_mut() {
+        let avail = st.buf.len() / 2;
+        let consumed = (st.pos.floor() as usize).min(avail);
+        if consumed > 0 {
+            st.buf.drain(..consumed * 2);
+            st.pos = (st.pos - consumed as f64).max(0.0);
+        }
+        if !st.primed && st.buf.is_empty() {
+            st.pos = 0.0;
         }
     }
 }

@@ -1058,6 +1058,7 @@ fn spawn_media_loops(
     tokio::spawn(async move {
         let cipher = XChaCha20Poly1305::new(&secret_key.into());
         let mut buf = [0u8; 2048];
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
@@ -1065,6 +1066,16 @@ fn spawn_media_loops(
                     if *shutdown_rx.borrow() {
                         return;
                     }
+                }
+                _ = async {
+                    if let Some(deadline) = flush_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if flush_deadline.is_some() => {
+                    let still_pending = audio.flush_expired_reorder_packets();
+                    flush_deadline = still_pending.then(|| tokio::time::Instant::now() + Duration::from_millis(25));
                 }
                 recv = sock.recv_from(&mut buf) => {
                     let Ok((n, _)) = recv else {
@@ -1087,6 +1098,10 @@ fn spawn_media_loops(
                     let has_ext = (pkt[0] & 0x10) != 0;
                     let rtp_seq = u16::from_be_bytes([pkt[2], pkt[3]]);
                     let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                    // Never play back our own reflected/loopback RTP stream through the local speakers.
+                    if ssrc == my_ssrc {
+                        continue;
+                    }
 
                     // In aead_xchacha20_poly1305_rtpsize, AAD covers fixed header + CSRC + 4-byte ext header.
                     let aad_len = 12 + csrc_count * 4 + if has_ext { 4 } else { 0 };
@@ -1110,6 +1125,12 @@ fn spawn_media_loops(
 
                     if plain == OPUS_SILENCE_PACKET {
                         audio.push_incoming_opus_seq(ssrc, Some(rtp_seq), &plain);
+                        let has_pending = audio.has_pending_reorder();
+                        flush_deadline = if has_pending {
+                            Some(flush_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(25)))
+                        } else {
+                            None
+                        };
                         continue;
                     }
 
@@ -1136,6 +1157,12 @@ fn spawn_media_loops(
                     };
 
                     audio.push_incoming_opus_seq(ssrc, Some(rtp_seq), &opus_bytes);
+                    let has_pending = audio.has_pending_reorder();
+                    flush_deadline = if has_pending {
+                        Some(flush_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(25)))
+                    } else {
+                        None
+                    };
                 }
             }
         }
