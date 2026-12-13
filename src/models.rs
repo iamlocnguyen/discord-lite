@@ -902,20 +902,15 @@ pub struct LocalTimestampParts {
 }
 
 /// Extracts local date & time from a Discord snowflake ID using Windows timezone conversion.
-///
-/// Discord snowflakes encode UTC milliseconds since `2015-01-01T00:00:00Z` in bits `22..`.
-/// Falls back cleanly to `None` if `id` is not a valid snowflake.
-pub fn snowflake_local_parts(id: &str) -> Option<LocalTimestampParts> {
-    let snow = parse_snowflake_u64(id)?;
-    const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-    let unix_ms = (snow >> 22).saturating_add(DISCORD_EPOCH_MS);
-
+/// Converts a Unix timestamp (seconds) into `(year, month, day, hour, minute)` in local time on Windows,
+/// or UTC on non-Windows platforms.
+#[cfg(windows)]
+fn unix_secs_to_parts(unix_secs: u64) -> Option<(i32, u8, u8, u8, u8)> {
     // Windows FILETIME counts 100ns intervals since 1601-01-01; Unix epoch offset is 11644473600s.
     const UNIX_TO_WIN_EPOCH_100NS: u64 = 116_444_736_000_000_000;
-    let ft_ticks = unix_ms
-        .saturating_mul(10_000)
+    let ft_ticks = unix_secs
+        .saturating_mul(10_000_000)
         .saturating_add(UNIX_TO_WIN_EPOCH_100NS);
-
     let ft = windows_sys::Win32::Foundation::FILETIME {
         dwLowDateTime: ft_ticks as u32,
         dwHighDateTime: (ft_ticks >> 32) as u32,
@@ -937,13 +932,52 @@ pub fn snowflake_local_parts(id: &str) -> Option<LocalTimestampParts> {
         )
     };
     let st = if ok_local != 0 { local_st } else { utc_st };
+    Some((
+        st.wYear as i32,
+        st.wMonth as u8,
+        st.wDay as u8,
+        st.wHour as u8,
+        st.wMinute as u8,
+    ))
+}
+
+#[cfg(not(windows))]
+fn unix_secs_to_parts(unix_secs: u64) -> Option<(i32, u8, u8, u8, u8)> {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = (secs_of_day / 3_600) as u8;
+    let minute = ((secs_of_day % 3_600) / 60) as u8;
+
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    Some((year, m, d, hour, minute))
+}
+
+/// Converts a Discord snowflake ID into local calendar components.
+///
+/// Discord snowflakes encode UTC milliseconds since `2015-01-01T00:00:00Z` in bits `22..`.
+/// Falls back cleanly to `None` if `id` is not a valid snowflake.
+pub fn snowflake_local_parts(id: &str) -> Option<LocalTimestampParts> {
+    let snow = parse_snowflake_u64(id)?;
+    const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+    let unix_ms = (snow >> 22).saturating_add(DISCORD_EPOCH_MS);
+    let (year, month, day, hour, minute) = unix_secs_to_parts(unix_ms / 1_000)?;
 
     Some(LocalTimestampParts {
-        year: st.wYear as i32,
-        month: st.wMonth as u8,
-        day: st.wDay as u8,
-        hour: st.wHour as u8,
-        minute: st.wMinute as u8,
+        year,
+        month,
+        day,
+        hour,
+        minute,
         epoch_ms: unix_ms,
     })
 }
@@ -953,34 +987,12 @@ pub fn format_unix_local(unix_secs: i64) -> String {
     if unix_secs < 0 {
         return "Thời gian không hợp lệ".to_string();
     }
-    const UNIX_TO_WIN_EPOCH_100NS: u64 = 116_444_736_000_000_000;
-    let ft_ticks = (unix_secs as u64)
-        .saturating_mul(10_000_000)
-        .saturating_add(UNIX_TO_WIN_EPOCH_100NS);
-    let ft = windows_sys::Win32::Foundation::FILETIME {
-        dwLowDateTime: ft_ticks as u32,
-        dwHighDateTime: (ft_ticks >> 32) as u32,
-    };
-    let mut utc_st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-    let mut local_st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-    let ok_utc = unsafe {
-        windows_sys::Win32::System::Time::FileTimeToSystemTime(&ft, &mut utc_st)
-    };
-    if ok_utc == 0 {
-        return format!("{unix_secs}");
+    match unix_secs_to_parts(unix_secs as u64) {
+        Some((year, month, day, hour, minute)) => {
+            format!("{day:02}/{month:02}/{year:04} {hour:02}:{minute:02}")
+        }
+        None => format!("{unix_secs}"),
     }
-    let ok_local = unsafe {
-        windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime(
-            std::ptr::null(),
-            &utc_st,
-            &mut local_st,
-        )
-    };
-    let st = if ok_local != 0 { local_st } else { utc_st };
-    format!(
-        "{:02}/{:02}/{:04} {:02}:{:02}",
-        st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute
-    )
 }
 
 /// Formats an ISO-8601 Discord timestamp into a compact `MM-DD HH:MM` string.

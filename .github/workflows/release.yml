@@ -9,6 +9,7 @@ on:
     paths:
       - "src/**"
       - "assets/**"
+      - "packaging/**"
       - "Cargo.toml"
       - "build.rs"
       - ".github/workflows/release.yml"
@@ -102,6 +103,12 @@ jobs:
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             label: windows-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            label: macos-intel
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            label: macos-apple-silicon
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_BUILD_WARNINGS: allow
@@ -114,20 +121,52 @@ jobs:
           target: ${{ matrix.target }}
 
       - name: Build Windows binary
+        if: runner.os == 'Windows'
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package Windows download
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $exe = "target/${{ matrix.target }}/release/discord-lite.exe"
           if (-not (Test-Path $exe)) { throw "Missing built binary: $exe" }
           Copy-Item $exe (Join-Path $env:RUNNER_TEMP 'DiscordLite-${{ matrix.label }}.exe')
 
+      - name: Build and package macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.target }}"
+
+          app="$RUNNER_TEMP/Discord Lite.app"
+          contents="$app/Contents"
+          mkdir -p "$contents/MacOS" "$contents/Resources"
+          cp "target/${{ matrix.target }}/release/discord-lite" "$contents/MacOS/DiscordLite"
+          cp packaging/macos/Info.plist "$contents/Info.plist"
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RELEASE_VERSION" "$contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RELEASE_VERSION" "$contents/Info.plist"
+
+          iconset="$RUNNER_TEMP/DiscordLite.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            double=$((size * 2))
+            sips -z "$size" "$size" assets/discord.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+            sips -z "$double" "$double" assets/discord.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$iconset" -o "$contents/Resources/AppIcon.icns"
+
+          hdiutil create -volname "Discord Lite" -srcfolder "$app" -ov -format UDZO "$RUNNER_TEMP/DiscordLite-${{ matrix.label }}.dmg"
+
       - name: Upload packaged download
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
-          path: ${{ runner.temp }}/DiscordLite-${{ matrix.label }}.exe
+          path: ${{ runner.temp }}/DiscordLite-${{ matrix.label }}.*
           if-no-files-found: error
 
   publish:
@@ -169,6 +208,8 @@ jobs:
               "windows-x86_64": "DiscordLite-windows-x64.exe",
               "windows-x86": "DiscordLite-windows-x86.exe",
               "windows-aarch64": "DiscordLite-windows-arm64.exe",
+              "macos-aarch64": "DiscordLite-macos-apple-silicon.dmg",
+              "macos-x86_64": "DiscordLite-macos-intel.dmg",
           }
 
           assets = {}
@@ -214,6 +255,9 @@ jobs:
           notes_file=$(mktemp)
           printf '%s\n' \
             'Bản tải cho Windows là file `.exe` chạy trực tiếp (x64, ARM64, x86).' \
+            'Bản tải cho macOS là bộ cài `.dmg` cho chip Apple Silicon và Intel.' \
+            '' \
+            'Lưu ý: Bản macOS chưa ký chứng chỉ Apple Developer; lần mở đầu tiên vui lòng chuột phải vào `Discord Lite.app` và chọn Open.' \
             > "$notes_file"
 
           gh release create "$tag" dist/* \
