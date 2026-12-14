@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, Key, Modifiers, RichText, Vec2};
 
 use crate::models::{NetCommand, PresenceStatus, RelationshipAction, RelationshipType};
+use crate::updater::CURRENT_VERSION;
 
 use super::theme::{
     BG_ACTIVE, BG_CALL_STAGE, BG_CHAT, BG_DOCK, BG_HOVER, BG_RAIL, BG_SIDEBAR, BG_SURFACE,
@@ -687,11 +688,106 @@ impl DiscordLiteApp {
                     ui.add_space(8.0);
                 }
                 ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Discord Lite — 100% Pure Rust (0 WebView2)")
-                        .size(11.5)
+                    RichText::new("CẬP NHẬT & BIỂU TƯỢNG DESKTOP")
+                        .size(11.0)
+                        .strong()
                         .color(TEXT_MUTED),
                 );
+                ui.add_space(6.0);
+                egui::Frame::NONE
+                    .fill(BG_SIDEBAR)
+                    .stroke(egui::Stroke::new(1.0, BG_RAIL))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("Discord Lite v{CURRENT_VERSION} — 100% Pure Rust"))
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        if let Some((is_err, ref msg)) = self.update_status_msg {
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(12.0)
+                                    .color(if is_err { TEXT_ERROR } else { TEXT_SUCCESS }),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        if let Some(pct) = self.update_downloading_pct {
+                            ui.add(
+                                egui::ProgressBar::new((pct as f32 / 100.0).clamp(0.0, 1.0))
+                                    .text(format!("Đang tải {pct}%")),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let busy = self.update_checking || self.update_downloading_pct.is_some();
+                            let check_label = if self.update_checking {
+                                "Đang kiểm tra..."
+                            } else {
+                                "Kiểm tra cập nhật"
+                            };
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(check_label))
+                                .clicked()
+                            {
+                                self.update_checking = true;
+                                self.update_status_msg = Some((
+                                    false,
+                                    "Đang kiểm tra phiên bản mới trên GitHub...".to_string(),
+                                ));
+                                self.worker.send(NetCommand::CheckForUpdates { manual: true });
+                            }
+
+                            if let Some(info) = self.available_update.clone()
+                                && ui
+                                    .add_enabled(
+                                        self.update_downloading_pct.is_none(),
+                                        egui::Button::new(
+                                            RichText::new(format!("Cập nhật lên v{}", info.version))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(BLURPLE),
+                                    )
+                                    .clicked()
+                            {
+                                self.dismissed_update_version = None;
+                                self.update_downloading_pct = Some(0);
+                                self.update_status_msg = Some((
+                                    false,
+                                    format!("Đang tải v{}...", info.version),
+                                ));
+                                self.worker.send(NetCommand::InstallUpdate(info));
+                            }
+
+                            if cfg!(windows) && ui.button("Tạo biểu tượng trên Desktop").clicked() {
+                                match std::env::current_exe().map_err(|e| e.to_string()).and_then(
+                                    |exe| crate::win_shell::create_desktop_shortcut_for_exe(&exe),
+                                ) {
+                                    Ok(lnk) => {
+                                        self.user_settings.desktop_shortcut_created = true;
+                                        save_prefs = true;
+                                        self.update_status_msg = Some((
+                                            false,
+                                            format!(
+                                                "Đã tạo biểu tượng ngoài Desktop: {}",
+                                                lnk.display()
+                                            ),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.update_status_msg = Some((true, err));
+                                    }
+                                }
+                            }
+                        });
+                    });
                                     }
                                 });
                             });

@@ -265,6 +265,8 @@ pub struct LocalUserSettings {
     pub mic_gain: f32,
     /// Smooth RMS noise gate threshold (`0.0..=0.2`, `0.0` = disabled).
     pub noise_gate: f32,
+    /// Tracks whether the first-run Desktop shortcut was already created (respects manual deletion).
+    pub desktop_shortcut_created: bool,
 }
 
 impl Default for LocalUserSettings {
@@ -278,6 +280,7 @@ impl Default for LocalUserSettings {
             output_gain: 1.0,
             mic_gain: 1.0,
             noise_gate: 0.0,
+            desktop_shortcut_created: false,
         }
     }
 }
@@ -526,6 +529,10 @@ pub enum NetCommand {
         quality: ScreenShareQuality,
     },
     StopScreenShare,
+    CheckForUpdates {
+        manual: bool,
+    },
+    InstallUpdate(crate::updater::ReleaseUpdateInfo),
 }
 
 /// Internal voice & Go Live stream signaling events received from the Main Gateway.
@@ -736,6 +743,16 @@ pub enum NetEvent {
         active: bool,
         status: String,
     },
+    UpdateAvailable(crate::updater::ReleaseUpdateInfo),
+    UpdateUpToDate {
+        manual: bool,
+    },
+    UpdateDownloadProgress(u8),
+    UpdateError {
+        manual: bool,
+        message: String,
+    },
+    UpdateRestarting,
     Error(String),
     Disconnected(String),
 }

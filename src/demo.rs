@@ -454,6 +454,17 @@ pub async fn run_demo_worker(
                 emit(NetEvent::MicTestLevel(0.0));
             }
             NetCommand::DeclineDmCall { .. } => {}
+            NetCommand::CheckForUpdates { manual } => {
+                if manual {
+                    emit(NetEvent::UpdateUpToDate { manual: true });
+                }
+            }
+            NetCommand::InstallUpdate(_) => {
+                emit(NetEvent::UpdateError {
+                    manual: true,
+                    message: "Chế độ Demo không hỗ trợ tự cập nhật.".to_string(),
+                });
+            }
             NetCommand::LoadChannels { .. }
             | NetCommand::LoginPassword { .. }
             | NetCommand::SubmitMfa { .. }

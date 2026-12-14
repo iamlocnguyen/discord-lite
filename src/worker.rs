@@ -20,6 +20,7 @@ use crate::models::{
 use crate::remote_auth;
 use crate::rest::{self, DiscordRest, LoginOutcome};
 use crate::screen_share::{self, ScreenShareParams};
+use crate::updater::{self, CURRENT_VERSION, GITHUB_LATEST_RELEASE_API};
 use crate::voice::{self, VoiceConnectParams};
 
 /// Handle held by the `egui` UI thread to communicate with the background `tokio` worker.
@@ -134,6 +135,8 @@ async fn worker_loop(
     let mut preferred_custom_status = String::new();
     let mut last_presence_sent: Option<Instant> = None;
     let mut typing_cooldowns: HashMap<String, Instant> = HashMap::new();
+    let update_busy = Arc::new(AtomicBool::new(false));
+    let updater_client = reqwest::Client::new();
 
     let emit = move |ev: NetEvent| {
         let _ = event_tx.send(ev);
@@ -1052,6 +1055,93 @@ async fn worker_loop(
                     match client.open_dm_channel(&user_id).await {
                         Ok(ch) => emit_clone(NetEvent::DmChannelOpened(ch)),
                         Err(e) => emit_clone(NetEvent::Error(e)),
+                    }
+                });
+            }
+            NetCommand::CheckForUpdates { manual } => {
+                // Guard against overlapping check/download operations on double-clicks (S7).
+                if update_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let client = updater_client.clone();
+                let busy = Arc::clone(&update_busy);
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    let result = updater::check_latest_release(
+                        &client,
+                        GITHUB_LATEST_RELEASE_API,
+                        CURRENT_VERSION,
+                    )
+                    .await;
+                    busy.store(false, Ordering::Release);
+                    match result {
+                        Ok(Some(info)) => emit_clone(NetEvent::UpdateAvailable(info)),
+                        Ok(None) => emit_clone(NetEvent::UpdateUpToDate { manual }),
+                        Err(message) => emit_clone(NetEvent::UpdateError { manual, message }),
+                    }
+                });
+            }
+            NetCommand::InstallUpdate(info) => {
+                if update_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(target_exe) = std::env::current_exe() else {
+                    update_busy.store(false, Ordering::Release);
+                    emit(NetEvent::UpdateError {
+                        manual: true,
+                        message: "Không xác định được đường dẫn discord-lite.exe đang chạy."
+                            .to_string(),
+                    });
+                    continue;
+                };
+                let client = updater_client.clone();
+                let busy = Arc::clone(&update_busy);
+                let emit_clone = emit.clone();
+                tokio::spawn(async move {
+                    let progress_emit = emit_clone.clone();
+                    let staged = match updater::download_and_stage_update(
+                        &client,
+                        &info,
+                        &target_exe,
+                        move |pct| progress_emit(NetEvent::UpdateDownloadProgress(pct)),
+                    )
+                    .await
+                    {
+                        Ok(path) => path,
+                        Err(message) => {
+                            busy.store(false, Ordering::Release);
+                            emit_clone(NetEvent::UpdateError {
+                                manual: true,
+                                message,
+                            });
+                            return;
+                        }
+                    };
+
+                    let extra_args: Vec<std::ffi::OsString> =
+                        std::env::args_os().skip(1).collect();
+                    let res = tokio::task::spawn_blocking(move || {
+                        updater::apply_staged_update_and_spawn(&staged, &target_exe, &extra_args)
+                    })
+                    .await;
+                    busy.store(false, Ordering::Release);
+
+                    match res {
+                        Ok(Ok(())) => emit_clone(NetEvent::UpdateRestarting),
+                        Ok(Err(message)) => emit_clone(NetEvent::UpdateError {
+                            manual: true,
+                            message,
+                        }),
+                        Err(e) => emit_clone(NetEvent::UpdateError {
+                            manual: true,
+                            message: format!("Lỗi tác vụ cài đặt cập nhật: {e}"),
+                        }),
                     }
                 });
             }

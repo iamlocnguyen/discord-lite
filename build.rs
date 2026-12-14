@@ -3,7 +3,7 @@
 //! File Explorer, and Notifications display "Discord Lite" with the Discord icon.
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -14,7 +14,8 @@ fn main() {
         return;
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
     let ico_path = manifest_dir.join("assets").join("discord.ico");
     if !ico_path.is_file() {
         return;
@@ -67,21 +68,18 @@ END
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
-    // On MSVC targets, prefer Windows SDK rc.exe (supports x86/x64/arm64)
-    if target_env == "msvc" {
-        if let Some(rc_exe) = find_windows_sdk_rc() {
-            if let Ok(s) = Command::new(rc_exe)
-                .args(["/nologo", "/fo"])
-                .arg(&res_path)
-                .arg(&rc_path)
-                .status()
-            {
-                if s.success() {
-                    println!("cargo:rustc-link-arg={}", res_path.display());
-                    return;
-                }
-            }
-        }
+    // On MSVC targets, prefer Windows SDK rc.exe (supports x86/x64/arm64).
+    if target_env == "msvc"
+        && let Some(rc_exe) = find_windows_sdk_rc()
+        && let Ok(s) = Command::new(rc_exe)
+            .args(["/nologo", "/fo"])
+            .arg(&res_path)
+            .arg(&rc_path)
+            .status()
+        && s.success()
+    {
+        println!("cargo:rustc-link-arg={}", res_path.display());
+        return;
     }
 
     let windres_format = match target_arch.as_str() {
@@ -93,7 +91,8 @@ END
         return;
     };
 
-    let status = Command::new("windres")
+    let windres = find_windres_executable(&manifest_dir);
+    let status = Command::new(&windres)
         .args([
             rc_path.to_str().unwrap(),
             "-F",
@@ -105,13 +104,37 @@ END
         ])
         .status();
 
-    if let Ok(s) = status {
-        if s.success() {
-            println!("cargo:rustc-link-arg={}", obj_path.display());
-        }
+    if let Ok(s) = status
+        && s.success()
+    {
+        println!("cargo:rustc-link-arg={}", obj_path.display());
     }
 }
 
+/// Resolves `windres.exe` from `CC_x86_64_pc_windows_gnu`, local portable `env/mingw64`, or `PATH`.
+fn find_windres_executable(manifest_dir: &Path) -> PathBuf {
+    if let Ok(cc) = env::var("CC_x86_64_pc_windows_gnu")
+        && let Some(bin_dir) = Path::new(&cc).parent()
+    {
+        let candidate = bin_dir.join("windres.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    let local_portable = manifest_dir
+        .join("env")
+        .join("mingw64")
+        .join("bin")
+        .join("windres.exe");
+    if local_portable.is_file() {
+        return local_portable;
+    }
+
+    PathBuf::from("windres")
+}
+
+/// Locates `rc.exe` in `PATH` or the newest Windows 10/11 SDK bin folder for MSVC CI builds.
 fn find_windows_sdk_rc() -> Option<PathBuf> {
     if Command::new("rc.exe").arg("/?").output().is_ok() {
         return Some(PathBuf::from("rc.exe"));
@@ -144,6 +167,7 @@ fn find_windows_sdk_rc() -> Option<PathBuf> {
     None
 }
 
+/// Parses a `MAJOR.MINOR.PATCH` version string into 16-bit Windows VERSIONINFO components.
 fn parse_win_semver(raw: &str) -> (u16, u16, u16) {
     let mut parts = raw
         .trim()

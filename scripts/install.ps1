@@ -318,7 +318,7 @@ function Set-IsolatedEnvironment {
     Doi tuong cau hinh mingw tu toolchain.lock.json.
 .NOTES
     Giai nen goi tu giai nen .7z.exe vao thu muc staging roi doi ten nguyen tu
-    staging\w64devkit -> env\mingw64 de giu dong bo duong dan voi chay.bat va mo_env.bat.
+    staging\w64devkit -> env\mingw64 de giu co dinh duong dan toolchain trong env\.
 #>
 function Install-MinGW {
     param(

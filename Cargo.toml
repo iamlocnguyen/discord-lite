@@ -1,8 +1,9 @@
 [package]
 name = "discord-lite"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Discord Lite — 100% pure-Rust Discord desktop client (eframe/egui + WASAPI + DAVE E2EE + Go Live)"
+build = "build.rs"
 
 [[bin]]
 name = "discord-lite"
@@ -30,7 +31,7 @@ xcap = "0.10"
 openh264 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Time", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Time", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "z"

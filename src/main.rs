@@ -10,6 +10,7 @@ mod remote_auth;
 mod rest;
 mod screen_share;
 mod ui;
+mod updater;
 mod voice;
 mod win_shell;
 mod worker;
@@ -24,6 +25,8 @@ use crate::ui::DiscordLiteApp;
 /// Loads Windows' system Segoe UI (regular + optional bold) font for crisp Vietnamese
 /// Unicode and markdown rendering without bundling multi-megabyte font files.
 fn main() -> eframe::Result<()> {
+    updater::cleanup_old_executable_on_startup();
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("discord_lite=info,warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();

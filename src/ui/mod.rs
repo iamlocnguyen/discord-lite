@@ -23,6 +23,8 @@ use crate::models::{
     NetEvent, OpId, PresenceStatus, ScreenShareQuality, UserProfileSummary, VoiceParticipant,
     highest_role_color, parse_snowflake_u64, sanitize_audio_gain, sanitize_noise_gate,
 };
+use crate::updater::{CURRENT_VERSION, ReleaseUpdateInfo};
+use crate::win_shell;
 use crate::worker::WorkerHandle;
 
 use theme::{
@@ -277,6 +279,11 @@ pub struct DiscordLiteApp {
     screen_sharing: bool,
     screen_share_quality: ScreenShareQuality,
     screen_share_status: String,
+    update_checking: bool,
+    update_downloading_pct: Option<u8>,
+    available_update: Option<ReleaseUpdateInfo>,
+    dismissed_update_version: Option<String>,
+    update_status_msg: Option<(bool, String)>,
     last_error: Option<String>,
 }
 
@@ -285,8 +292,14 @@ impl DiscordLiteApp {
     /// non-sensitive UI preferences, and spawns the background `tokio` worker.
     pub fn new(cc: &eframe::CreationContext<'_>, demo_mode: bool, has_bold_font: bool) -> Self {
         apply_discord_theme(&cc.egui_ctx);
-        let user_settings = load_local_settings();
+        let mut user_settings = load_local_settings();
+        if !demo_mode && win_shell::ensure_desktop_shortcut_on_first_run(&mut user_settings.desktop_shortcut_created) {
+            save_local_settings(&user_settings);
+        }
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), demo_mode);
+        if !demo_mode {
+            worker.send(NetCommand::CheckForUpdates { manual: false });
+        }
         worker.send(NetCommand::SetAudioTuning {
             output_gain: user_settings.output_gain,
             mic_gain: user_settings.mic_gain,
@@ -406,6 +419,11 @@ impl DiscordLiteApp {
             screen_sharing: false,
             screen_share_quality: ScreenShareQuality::FullHd1080p30,
             screen_share_status: String::new(),
+            update_checking: !demo_mode,
+            update_downloading_pct: None,
+            available_update: None,
+            dismissed_update_version: None,
+            update_status_msg: None,
             last_error: None,
         }
     }
@@ -1206,6 +1224,46 @@ impl DiscordLiteApp {
                 NetEvent::ScreenShareStatus { active, status } => {
                     self.screen_sharing = active;
                     self.screen_share_status = status;
+                }
+                NetEvent::UpdateAvailable(info) => {
+                    self.update_checking = false;
+                    self.update_downloading_pct = None;
+                    self.update_status_msg = Some((
+                        false,
+                        format!("Đã có phiên bản mới v{} (hiện tại v{}).", info.version, CURRENT_VERSION),
+                    ));
+                    self.available_update = Some(info);
+                }
+                NetEvent::UpdateUpToDate { manual } => {
+                    self.update_checking = false;
+                    self.update_downloading_pct = None;
+                    if manual {
+                        let note = if self.demo_mode {
+                            format!("Chế độ Demo đang chạy v{CURRENT_VERSION} (offline).")
+                        } else {
+                            format!("Bạn đang dùng phiên bản mới nhất (v{CURRENT_VERSION}).")
+                        };
+                        self.update_status_msg = Some((false, note));
+                    }
+                }
+                NetEvent::UpdateDownloadProgress(pct) => {
+                    self.update_downloading_pct = Some(pct);
+                }
+                NetEvent::UpdateError { manual, message } => {
+                    self.update_checking = false;
+                    self.update_downloading_pct = None;
+                    if manual {
+                        self.update_status_msg = Some((true, message.clone()));
+                        self.last_error = Some(message);
+                    }
+                }
+                NetEvent::UpdateRestarting => {
+                    self.update_downloading_pct = Some(100);
+                    self.update_status_msg = Some((
+                        false,
+                        "Đang khởi động lại phiên bản mới...".to_string(),
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 NetEvent::Error(err) => {
                     self.search_loading = false;
@@ -2373,12 +2431,81 @@ impl DiscordLiteApp {
             }
         });
     }
+    /// Renders the non-intrusive update notification bar when a newer release is found or downloading.
+    fn render_update_banner(&mut self, ui: &mut egui::Ui) {
+        let downloading_pct = self.update_downloading_pct;
+        let show_available = self.available_update.as_ref().is_some_and(|info| {
+            self.dismissed_update_version.as_deref() != Some(info.version.as_str())
+        });
+        if downloading_pct.is_none() && !show_available {
+            return;
+        }
+
+        egui::Panel::top("update_notification_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(38, 43, 74))
+                    .stroke(egui::Stroke::new(1.0, BLURPLE))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(pct) = downloading_pct {
+                        ui.label(
+                            RichText::new(format!("Đang tải & cài đặt bản cập nhật ({pct}%)..."))
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new((pct as f32 / 100.0).clamp(0.0, 1.0))
+                                .desired_width(180.0),
+                        );
+                    } else if let Some(info) = self.available_update.clone() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Đã có phiên bản mới Discord Lite v{} (hiện tại v{})",
+                                info.version, CURRENT_VERSION
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Để sau").clicked() {
+                                self.dismissed_update_version = Some(info.version.clone());
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Cập nhật & Khởi động lại")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(BLURPLE),
+                                )
+                                .clicked()
+                            {
+                                self.update_downloading_pct = Some(0);
+                                self.update_status_msg = Some((
+                                    false,
+                                    format!("Đang tải v{}...", info.version),
+                                ));
+                                self.worker.send(NetCommand::InstallUpdate(info));
+                            }
+                        });
+                    }
+                });
+            });
+    }
 }
 
 impl eframe::App for DiscordLiteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.process_events(&ctx);
+        self.render_update_banner(ui);
 
         match self.state {
             ConnectionState::LoggedOut
@@ -2427,7 +2554,8 @@ fn load_local_settings() -> LocalUserSettings {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return LocalUserSettings::default();
     };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let clean_raw = raw.trim_start_matches('\u{FEFF}');
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(clean_raw) else {
         return LocalUserSettings::default();
     };
     let status = val
@@ -2472,6 +2600,10 @@ fn load_local_settings() -> LocalUserSettings {
         .and_then(serde_json::Value::as_f64)
         .map(|v| sanitize_noise_gate(v as f32))
         .unwrap_or(defaults.noise_gate);
+    let desktop_shortcut_created = val
+        .get("desktop_shortcut_created")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(defaults.desktop_shortcut_created);
     LocalUserSettings {
         preferred_status: status,
         custom_status,
@@ -2481,6 +2613,7 @@ fn load_local_settings() -> LocalUserSettings {
         output_gain,
         mic_gain,
         noise_gate,
+        desktop_shortcut_created,
     }
 }
 
@@ -2500,6 +2633,7 @@ pub(super) fn save_local_settings(settings: &LocalUserSettings) {
         "output_gain": sanitize_audio_gain(settings.output_gain),
         "mic_gain": sanitize_audio_gain(settings.mic_gain),
         "noise_gate": sanitize_noise_gate(settings.noise_gate),
+        "desktop_shortcut_created": settings.desktop_shortcut_created,
     });
     let _ = std::fs::write(path, body.to_string());
 }
